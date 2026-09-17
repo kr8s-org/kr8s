@@ -526,6 +526,41 @@ async def test_create(example_pod_spec, example_service_spec):
     await service.delete()
 
 
+async def test_create_with_api(example_pod_spec, ns):
+    pod = await Pod(example_pod_spec)
+    del pod.raw["metadata"]["namespace"]
+    other = await kr8s.asyncio.api(namespace=ns)
+    assert pod.api is not other
+    with patch.object(other, "call_api", wraps=other.call_api) as call_api:
+        await kr8s.asyncio.create([pod], api=other)
+    call_api.assert_called_once()
+    assert pod.api is other
+    assert pod.namespace == ns
+    await pod.delete()
+
+
+async def test_create_keeps_bound_api(example_pod_spec):
+    default = await kr8s.asyncio.api()
+    bound = await kr8s.asyncio.api(namespace="default")
+    assert bound is not default
+    pod = await Pod(example_pod_spec, api=bound)
+    with patch.object(bound, "call_api", wraps=bound.call_api) as call_api:
+        await kr8s.asyncio.create([pod])
+    call_api.assert_called_once()
+    assert pod.api is bound
+    await pod.delete()
+
+
+def test_create_with_api_sync(example_pod_spec, ns):
+    pod = SyncPod(example_pod_spec)
+    other = kr8s.api(namespace=ns)
+    assert pod.api is not other
+    with patch.object(other, "call_api", wraps=other.call_api) as call_api:
+        kr8s.create([pod], api=other)
+    call_api.assert_called_once()
+    pod.delete()
+
+
 def test_create_sync(example_pod_spec, example_service_spec):
     pod = SyncPod(example_pod_spec)
     service = SyncService(example_service_spec)
