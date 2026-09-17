@@ -434,6 +434,28 @@ async def test_lookup_kind():
     )
 
 
+async def test_lookup_kind_with_a_hyphenated_singular():
+    api = await kr8s.asyncio.api()
+    resources = AsyncMock(
+        return_value=[
+            {
+                "version": "k8s.cni.cncf.io/v1",
+                "name": "network-attachment-definitions",
+                "singularName": "network-attachment-definition",
+                "kind": "NetworkAttachmentDefinition",
+                "namespaced": True,
+            }
+        ]
+    )
+    with patch.object(api, "async_api_resources", resources):
+        with patch.object(api, "async_api_resources_uncached", resources):
+            assert await api.lookup_kind("NetworkAttachmentDefinition") == (
+                "network-attachment-definition.k8s.cni.cncf.io/v1",
+                "network-attachment-definitions",
+                True,
+            )
+
+
 async def test_nonexisting_resource_type():
     api = await kr8s.asyncio.api()
 
