@@ -19,7 +19,7 @@ from kr8s._constants import (
     KUBERNETES_MAXIMUM_SUPPORTED_VERSION,
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
-from kr8s._exceptions import APITimeoutError, ExecError
+from kr8s._exceptions import APITimeoutError, ExecError, ServerError
 from kr8s.asyncio.objects import Pod, Service, Table
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
@@ -440,6 +440,15 @@ async def test_nonexisting_resource_type():
     with pytest.raises(ValueError):
         async for _ in api.get("foo.bar.baz/v1"):
             pass
+
+
+async def test_get_kind_discovery_error():
+    api = await kr8s.asyncio.api()
+    error = ServerError("the server is currently unable to handle the request")
+    with patch.object(api, "async_lookup_kind", side_effect=error):
+        with pytest.warns(UserWarning, match="unable to handle"):
+            with pytest.raises(ValueError, match="Unknown API version"):
+                [_ async for _ in api.get("shirts.stable.example.com")]
 
 
 @pytest.mark.parametrize(
