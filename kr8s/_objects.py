@@ -48,6 +48,11 @@ from kr8s.portforward import PortForward as SyncPortForward
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
 
 
+def _conditions_of(raw: dict) -> list[dict]:
+    """Return status.conditions, or [] when status or conditions is missing or null."""
+    return (raw.get("status") or {}).get("conditions") or []
+
+
 class APIObject:
     """Base class for Kubernetes objects."""
 
@@ -598,7 +603,7 @@ class APIObject:
                 if value == "true" or value == "false":
                     value = value.title()
                 status_conditions = list_dict_unpack(
-                    self.status.get("conditions", []), "type", "status"
+                    _conditions_of(self.raw), "type", "status"
                 )
                 results.append(status_conditions.get(field, None) == value)
             elif condition == "delete":
