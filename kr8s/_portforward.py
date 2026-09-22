@@ -196,11 +196,12 @@ class PortForward:
             yield self.local_port
 
         finally:
-            # Ensure all servers are closed properly
-            for server in self.servers:
+            # Close every listener before waiting on any.
+            servers, self.servers = self.servers, []
+            for server in servers:
                 server.close()
+            for server in servers:
                 await server.wait_closed()
-                self.servers.remove(server)
 
     async def _select_pod(self) -> APIObject:
         """Select a Pod to forward to."""
