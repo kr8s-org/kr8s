@@ -8,6 +8,7 @@ import pathlib
 import re
 import sys
 import time
+import warnings
 from collections.abc import AsyncGenerator, Generator
 from typing import (
     Any,
@@ -2310,6 +2311,34 @@ def object_from_spec(
     return cls(spec, api=api)
 
 
+async def _object_from_spec_discovered(
+    spec: dict,
+    api: Api,
+    _asyncio: bool = True,
+) -> APIObject:
+    """`object_from_spec`, with an unknown kind's scope and plural from discovery."""
+    try:
+        return object_from_spec(spec, api=api, _asyncio=_asyncio)
+    except KeyError:
+        pass
+    kind, version = spec["kind"], spec["apiVersion"]
+    lookup = f"{kind}.{version}" if "/" in version else f"{kind}/{version}"
+    try:
+        resolved, plural, namespaced = await api.async_lookup_kind(lookup)
+        # The lookup may resolve the same Kind name in another group.
+        if parse_kind(resolved)[1:] != parse_kind(lookup)[1:]:
+            raise ValueError(f"Kind {lookup} not found.")
+    except (ValueError, ServerError) as e:
+        # A manifest is often loaded before its CRD is applied: guess, as before.
+        warnings.warn(f"{e} Assuming {kind} is namespaced.", stacklevel=1)
+        cls = new_class(kind, version, asyncio=_asyncio)
+    else:
+        cls = new_class(
+            kind, version, asyncio=_asyncio, namespaced=namespaced, plural=plural
+        )
+    return cls(spec, api=api)
+
+
 async def object_from_name_type(
     name: str,
     namespace: str | None = None,
@@ -2376,8 +2405,8 @@ async def objects_from_files(
         with open(file) as f:
             for doc in yaml.safe_load_all(f):
                 if doc is not None:
-                    obj = object_from_spec(
-                        doc, api=api, allow_unknown_type=True, _asyncio=_asyncio
+                    obj = await _object_from_spec_discovered(
+                        doc, api=api, _asyncio=_asyncio
                     )
                     if _asyncio:
                         await obj
