@@ -20,7 +20,7 @@ from kr8s._constants import (
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
 from kr8s._exceptions import APITimeoutError, ExecError
-from kr8s.asyncio.objects import Pod, Service, Table
+from kr8s.asyncio.objects import Pod, Service, Table, new_class
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 
@@ -403,35 +403,42 @@ async def test_api_timeout() -> None:
 async def test_lookup_kind():
     api = await kr8s.asyncio.api()
 
-    assert await api.lookup_kind("no") == ("node/v1", "nodes", False)
-    assert await api.lookup_kind("nodes") == ("node/v1", "nodes", False)
-    assert await api.lookup_kind("po") == ("pod/v1", "pods", True)
-    assert await api.lookup_kind("pods/v1") == ("pod/v1", "pods", True)
+    assert await api.lookup_kind("no") == ("Node/v1", "nodes", False)
+    assert await api.lookup_kind("nodes") == ("Node/v1", "nodes", False)
+    assert await api.lookup_kind("po") == ("Pod/v1", "pods", True)
+    assert await api.lookup_kind("pods/v1") == ("Pod/v1", "pods", True)
     assert await api.lookup_kind("CSIStorageCapacity") == (
-        "csistoragecapacity.storage.k8s.io/v1",
+        "CSIStorageCapacity.storage.k8s.io/v1",
         "csistoragecapacities",
         True,
     )
     assert await api.lookup_kind("role") == (
-        "role.rbac.authorization.k8s.io/v1",
+        "Role.rbac.authorization.k8s.io/v1",
         "roles",
         True,
     )
     assert await api.lookup_kind("roles") == (
-        "role.rbac.authorization.k8s.io/v1",
+        "Role.rbac.authorization.k8s.io/v1",
         "roles",
         True,
     )
     assert await api.lookup_kind("roles.v1.rbac.authorization.k8s.io") == (
-        "role.rbac.authorization.k8s.io/v1",
+        "Role.rbac.authorization.k8s.io/v1",
         "roles",
         True,
     )
     assert await api.lookup_kind("roles.rbac.authorization.k8s.io") == (
-        "role.rbac.authorization.k8s.io/v1",
+        "Role.rbac.authorization.k8s.io/v1",
         "roles",
         True,
     )
+
+
+async def test_lookup_kind_keeps_kind_case(example_crd, ensure_gc):
+    api = await kr8s.asyncio.api()
+    kind, plural, namespaced = await api.lookup_kind("shirt")
+    assert kind == "Shirt.stable.example.com/v1"
+    assert new_class(kind, namespaced=namespaced, plural=plural).kind == "Shirt"
 
 
 async def test_nonexisting_resource_type():

@@ -399,14 +399,15 @@ class Api:
                 or kind == resource["singularName"]
                 or ("shortNames" in resource and kind in resource["shortNames"])
             ):
+                # The Kind, not singularName: new_class() takes its kind from this.
                 if "/" in resource["version"]:
                     return (
-                        f"{resource['singularName']}.{resource['version']}",
+                        f"{resource['kind']}.{resource['version']}",
                         resource["name"],
                         resource["namespaced"],
                     )
                 return (
-                    f"{resource['singularName']}/{resource['version']}",
+                    f"{resource['kind']}/{resource['version']}",
                     resource["name"],
                     resource["namespaced"],
                 )
