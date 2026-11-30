@@ -37,8 +37,6 @@ jobs:
             kubernetes-version: 1.33.12
           - python-version: "3.14"
             kubernetes-version: 1.32.11
-          - python-version: "3.14"
-            kubernetes-version: 1.31.14
     env:
       KUBECONFIG: .pytest-kind/pytest-kind/kubeconfig
       KIND_VERSION: v0.33.0
