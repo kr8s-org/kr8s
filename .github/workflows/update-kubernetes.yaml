@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/update-kubernetes.yaml
       - ci/update-kubernetes.py
+      - ci/version_support.py
 
 jobs:
   update-kubernetes:
