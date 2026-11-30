@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ruamel.yaml import YAML
+from version_support import update_version_support_table
 
 yaml = YAML(typ="rt")
 yaml.width = 2**16
@@ -260,6 +261,7 @@ def update_version_support(versions):
         version_support,
     )
     Path("kr8s/_constants.py").write_text(version_support)
+    update_version_support_table(versions)
 
 
 def main():
