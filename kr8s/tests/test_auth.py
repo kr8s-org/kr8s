@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import base64
+import gc
 import os
 import ssl
+import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -442,6 +444,48 @@ async def test_certs_not_encoded(kubeconfig_with_decoded_certs):
 async def test_certs_with_encoded_line_breaks(kubeconfig_with_line_breaks_in_certs):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_line_breaks_in_certs)
     assert await anext(api.get("pods", namespace=kr8s.ALL))
+
+
+def _inline_tls_files(auth):
+    return [
+        Path(f)
+        for f in (auth.client_cert_file, auth.client_key_file, auth.server_ca_file)
+    ]
+
+
+async def test_inline_tls_temp_files_replaced_on_reauthenticate(k8s_cluster):
+    auth = await KubeAuth(kubeconfig=k8s_cluster.kubeconfig_path)
+    old_files = _inline_tls_files(auth)
+    assert all(f.exists() for f in old_files)
+
+    await auth.reauthenticate()
+    new_files = _inline_tls_files(auth)
+    assert all(f.exists() for f in new_files)
+    assert not any(f.exists() for f in old_files)
+    assert isinstance(await auth.ssl_context(), ssl.SSLContext)
+
+
+async def test_inline_tls_temp_files_removed_on_garbage_collection(k8s_cluster):
+    auth = await KubeAuth(kubeconfig=k8s_cluster.kubeconfig_path)
+    files = _inline_tls_files(auth)
+    assert all(f.exists() for f in files)
+
+    del auth
+    gc.collect()
+    assert not any(f.exists() for f in files)
+
+
+def test_inline_tls_temp_files_removed_on_exit(k8s_cluster):
+    script = (
+        "import kr8s\n"
+        f"api = kr8s.api(kubeconfig={str(k8s_cluster.kubeconfig_path)!r})\n"
+        "auth = api.auth\n"
+        "print(auth.client_cert_file, auth.client_key_file, auth.server_ca_file)\n"
+    )
+    output = subprocess.check_output([sys.executable, "-c", script], text=True)
+    files = [Path(f) for f in output.split()]
+    assert len(files) == 3
+    assert not any(f.exists() for f in files)
 
 
 @pytest.mark.parametrize(

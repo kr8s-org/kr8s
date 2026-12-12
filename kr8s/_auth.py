@@ -7,6 +7,7 @@ import logging
 import os
 import pathlib
 import ssl
+import weakref
 from typing import Optional, Union
 
 import anyio
@@ -16,6 +17,18 @@ from ._config import KubeConfigSet
 from ._types import PathType
 
 logger = logging.getLogger(__name__)
+
+
+def _remove_files(paths: list[str]) -> None:
+    """Remove files, ignoring any that no longer exist."""
+    while paths:
+        path = paths.pop()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.debug(f"Unable to remove temporary file {path}: {e}")
 
 
 class KubeAuth:
@@ -60,6 +73,11 @@ class KubeAuth:
             )
 
         self.__auth_lock: anyio.Lock = anyio.Lock()
+        # Temporary files holding inline kubeconfig TLS data. They are removed when
+        # they are replaced on reauthentication, and when this object is garbage
+        # collected or the interpreter exits.
+        self._temp_files: list[str] = []
+        weakref.finalize(self, _remove_files, self._temp_files)
 
     def __await__(self):
         async def f():
@@ -72,19 +90,42 @@ class KubeAuth:
         """Reauthenticate with the server."""
         logger.debug("Reloading credentials")
         async with self.__auth_lock:
-            self.server = ""
-            if self._url:
-                logger.debug("URL specified manually")
-                if self._kubeconfig_path_or_dict is not False:
-                    await self._load_kubeconfig()
-                self.server = self._url
-            else:
-                if self._kubeconfig_path_or_dict is not False:
-                    await self._load_kubeconfig()
-                if self._serviceaccount and not self.server:
-                    await self._load_service_account()
-            if not self.server:
-                raise ValueError("Unable to find valid credentials")
+            stale_files = self._temp_files.copy()
+            self._temp_files.clear()
+            try:
+                self.server = ""
+                if self._url:
+                    logger.debug("URL specified manually")
+                    if self._kubeconfig_path_or_dict is not False:
+                        await self._load_kubeconfig()
+                    self.server = self._url
+                else:
+                    if self._kubeconfig_path_or_dict is not False:
+                        await self._load_kubeconfig()
+                    if self._serviceaccount and not self.server:
+                        await self._load_service_account()
+                if not self.server:
+                    raise ValueError("Unable to find valid credentials")
+            finally:
+                # Keep any file that is still referenced, remove the ones that were replaced
+                in_use = {
+                    str(f)
+                    for f in (
+                        self.client_cert_file,
+                        self.client_key_file,
+                        self.server_ca_file,
+                    )
+                    if f
+                }
+                self._temp_files.extend(f for f in stale_files if f in in_use)
+                _remove_files([f for f in stale_files if f not in in_use])
+
+    async def _write_temp_file(self, data: bytes) -> str:
+        """Write data to a temporary file that is cleaned up with this object."""
+        async with NamedTemporaryFile(delete=False) as tmp:
+            self._temp_files.append(str(tmp))
+            await tmp.write_bytes(data)
+        return str(tmp)
 
     async def ssl_context(self):
         async with self.__auth_lock:
@@ -209,13 +250,11 @@ class KubeAuth:
                     / client_key_path
                 )
         if "client-key-data" in self._user:
-            async with NamedTemporaryFile(delete=False) as key_file:
-                if "-----" in self._user["client-key-data"]:
-                    key_data = self._user["client-key-data"].encode()
-                else:
-                    key_data = base64.b64decode(self._user["client-key-data"])
-                await key_file.write_bytes(key_data)
-                self.client_key_file = str(key_file)
+            if "-----" in self._user["client-key-data"]:
+                key_data = self._user["client-key-data"].encode()
+            else:
+                key_data = base64.b64decode(self._user["client-key-data"])
+            self.client_key_file = await self._write_temp_file(key_data)
         if "client-certificate" in self._user:
             client_cert_path = anyio.Path(self._user["client-certificate"])
             if await client_cert_path.exists():
@@ -226,13 +265,11 @@ class KubeAuth:
                     / client_cert_path
                 )
         if "client-certificate-data" in self._user:
-            async with NamedTemporaryFile(delete=False) as cert_file:
-                if "-----" in self._user["client-certificate-data"]:
-                    cert_data = self._user["client-certificate-data"].encode()
-                else:
-                    cert_data = base64.b64decode(self._user["client-certificate-data"])
-                await cert_file.write_bytes(cert_data)
-                self.client_cert_file = str(cert_file)
+            if "-----" in self._user["client-certificate-data"]:
+                cert_data = self._user["client-certificate-data"].encode()
+            else:
+                cert_data = base64.b64decode(self._user["client-certificate-data"])
+            self.client_cert_file = await self._write_temp_file(cert_data)
         if "certificate-authority" in self._cluster:
             server_ca_path = anyio.Path(self._cluster["certificate-authority"])
             if await server_ca_path.exists():
@@ -243,16 +280,11 @@ class KubeAuth:
                     / server_ca_path
                 )
         if "certificate-authority-data" in self._cluster:
-            async with NamedTemporaryFile(delete=False) as ca_file:
-                if "-----" in self._cluster["certificate-authority-data"]:
-                    ca_data = self._cluster["certificate-authority-data"].encode()
-                else:
-                    ca_data = base64.b64decode(
-                        self._cluster["certificate-authority-data"]
-                    )
-
-                await ca_file.write_bytes(ca_data)
-                self.server_ca_file = str(ca_file)
+            if "-----" in self._cluster["certificate-authority-data"]:
+                ca_data = self._cluster["certificate-authority-data"].encode()
+            else:
+                ca_data = base64.b64decode(self._cluster["certificate-authority-data"])
+            self.server_ca_file = await self._write_temp_file(ca_data)
         if "token" in self._user:
             self.token = self._user["token"]
         if "username" in self._user or "password" in self._user:
