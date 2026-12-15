@@ -200,9 +200,9 @@ class Api:
                         response.raise_for_status()
                     yield response
             except httpx.HTTPStatusError as e:
-                # If we get a 401 or 403 our credentials may have expired so we
-                # reauthenticate and try again a few times before giving up.
-                if e.response.status_code in (401, 403) and auth_attempts < 3:
+                # A 401 may mean expired credentials: reauthenticate and retry.
+                # A 403 is a denial (RBAC, an admission webhook): raise it.
+                if e.response.status_code == 401 and auth_attempts < 3:
                     logger.debug(
                         f"Unauthorized {e.response.status_code} error, reauthenticating attempt {auth_attempts}"
                     )
