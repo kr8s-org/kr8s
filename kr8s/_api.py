@@ -85,7 +85,7 @@ class Api:
         self._kubeconfig = kwargs.get("kubeconfig")
         self._serviceaccount = kwargs.get("serviceaccount")
         self._session: httpx.AsyncClient | None = None
-        self._timeout = None
+        self._timeout = kwargs.get("timeout")
         self.auth = KubeAuth(
             url=self._url,
             kubeconfig=self._kubeconfig,
@@ -779,4 +779,6 @@ def hash_kwargs(kwargs: dict):
     for key in key_kwargs:
         if isinstance(key_kwargs[key], dict):
             key_kwargs[key] = json.dumps(key_kwargs[key])
+        elif isinstance(key_kwargs[key], httpx.Timeout):
+            key_kwargs[key] = tuple(sorted(key_kwargs[key].as_dict().items()))
     return frozenset(key_kwargs.items())

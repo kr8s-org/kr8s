@@ -15,6 +15,8 @@ from collections.abc import Generator
 from functools import partial, update_wrapper
 from typing import Union, cast
 
+import httpx
+
 from . import asyncio, objects, portforward
 from ._api import ALL
 from ._api import Api as _AsyncApi
@@ -201,6 +203,8 @@ def api(
     serviceaccount: str | None = None,
     namespace: str | None = None,
     context: str | None = None,
+    *,
+    timeout: float | httpx.Timeout | None = None,
 ) -> Api:
     """Create a :class:`kr8s.Api` object for interacting with the Kubernetes API.
 
@@ -212,6 +216,8 @@ def api(
         serviceaccount: The path of a service account to use
         namespace: The namespace to use
         context: The context to use
+        timeout: Seconds, or an :class:`httpx.Timeout`, before a request gives up.
+            ``None`` waits forever. Watches always wait forever.
 
     Returns:
         The API object
@@ -227,6 +233,7 @@ def api(
         serviceaccount=serviceaccount,
         namespace=namespace,
         context=context,
+        timeout=timeout,
         _asyncio=False,
     )
     assert isinstance(ret, Api)

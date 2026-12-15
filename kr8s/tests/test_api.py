@@ -400,6 +400,30 @@ async def test_api_timeout() -> None:
         await api.version()
 
 
+async def test_api_factory_timeout() -> None:
+    from httpx import Timeout
+
+    api = await kr8s.asyncio.api(timeout=10)
+    assert api._session
+    assert api._session.timeout.read == 10
+    assert await kr8s.asyncio.api(timeout=10) is api
+
+    api = await kr8s.asyncio.api(timeout=Timeout(20, connect=5))
+    assert api._session
+    assert api._session.timeout.read == 20
+    assert api._session.timeout.connect == 5
+
+    # The factory's own version check uses the timeout too.
+    with pytest.raises(APITimeoutError):
+        await kr8s.asyncio.api(timeout=0.00001)
+
+
+def test_api_factory_timeout_sync() -> None:
+    api = kr8s.api(timeout=10)
+    assert api._session
+    assert api._session.timeout.read == 10
+
+
 async def test_lookup_kind():
     api = await kr8s.asyncio.api()
 
