@@ -19,7 +19,7 @@ STDERR_CHANNEL: int = 2
 ERROR_CHANNEL: int = 3
 RESIZE_CHANNEL: int = 4
 CLOSE_CHANNEL: int = 255
-EXEC_PROTOCOL: str = "v4.channel.k8s.io"
+EXEC_PROTOCOLS: tuple[str, ...] = ("v5.channel.k8s.io", "v4.channel.k8s.io")
 
 
 class Exec:
@@ -60,7 +60,7 @@ class Exec:
         async with self._resource.api.open_websocket(
             version=self._resource.version,
             url=f"{self._resource.endpoint}/{self._resource.name}/exec",
-            subprotocols=(EXEC_PROTOCOL,),
+            subprotocols=EXEC_PROTOCOLS,
             namespace=self._resource.namespace,
             params={
                 "command": self.args,
