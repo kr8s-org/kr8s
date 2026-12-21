@@ -6,21 +6,23 @@ import sys
 import threading
 import warnings
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
 import kr8s
 import kr8s.asyncio
+from kr8s._api import Api
 from kr8s._async_utils import anext
 from kr8s._constants import (
     KUBERNETES_MAXIMUM_SUPPORTED_VERSION,
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
-from kr8s._exceptions import APITimeoutError, ExecError
-from kr8s.asyncio.objects import Pod, Service, Table
+from kr8s._exceptions import APITimeoutError, ExecError, ServerError
+from kr8s.asyncio.objects import DaemonSet, Pod, Service, Table
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 
@@ -683,3 +685,85 @@ async def test_list_raw() -> None:
     assert isinstance(pods[0], dict)
     assert "metadata" in pods[0]
     assert not isinstance(pods[0], Pod)
+
+
+def _mock_api(captured, response=None, error=None):
+    api = object.__new__(Api)
+    api.auth = Mock()
+    api.auth.namespace = "default"
+
+    @asynccontextmanager
+    async def fake_call_api(**kwargs):
+        captured.update(kwargs)
+        if error is not None:
+            raise error
+        yield response
+
+    api.call_api = fake_call_api
+    return api
+
+
+async def test_named_get_uses_direct_endpoint():
+    """Named get must GET endpoint/<name>, not list+fieldSelector (#680)."""
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {"name": "my-ds", "namespace": "default"},
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resources = [
+        resource
+        async for resource in api.async_get(DaemonSet, "my-ds", namespace="default")
+    ]
+    assert len(resources) == 1
+    assert resources[0].name == "my-ds"
+    assert captured["url"] == "daemonsets/my-ds"
+    assert not captured.get("params")
+
+
+async def test_named_get_404_yields_nothing():
+    """Direct named get preserves old behaviour: 404 yields no resources."""
+    captured = {}
+    error = ServerError(
+        "not found",
+        response=httpx.Response(404, json={"message": "not found"}),
+    )
+    api = _mock_api(captured, error=error)
+    resources = [
+        resource
+        async for resource in api.async_get(DaemonSet, "missing", namespace="default")
+    ]
+    assert resources == []
+    assert captured["url"] == "daemonsets/missing"
+
+
+async def test_named_get_with_selector_uses_collection():
+    """Named get combined with a selector keeps the collection path."""
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSetList",
+        "metadata": {},
+        "items": [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "metadata": {"name": "my-ds", "namespace": "default"},
+            }
+        ],
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resources = [
+        resource
+        async for resource in api.async_get(
+            DaemonSet,
+            "my-ds",
+            namespace="default",
+            label_selector={"app": "my-ds"},
+        )
+    ]
+    assert len(resources) == 1
+    assert captured["url"] == "daemonsets"
+    assert captured["params"]["labelSelector"] == "app=my-ds"
+    assert captured["params"]["fieldSelector"].startswith("metadata.name=my-ds")
