@@ -5,6 +5,7 @@ import os
 import ssl
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -442,6 +443,24 @@ async def test_certs_not_encoded(kubeconfig_with_decoded_certs):
 async def test_certs_with_encoded_line_breaks(kubeconfig_with_line_breaks_in_certs):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_line_breaks_in_certs)
     assert await anext(api.get("pods", namespace=kr8s.ALL))
+
+
+async def test_ssl_context_loads_certificates_off_the_event_loop(
+    k8s_cluster, monkeypatch
+):
+    threads = []
+    load_cert_chain = ssl.SSLContext.load_cert_chain
+
+    def recording_load_cert_chain(self, *args, **kwargs):
+        threads.append(threading.get_ident())
+        return load_cert_chain(self, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", recording_load_cert_chain)
+    auth = await KubeAuth(kubeconfig=k8s_cluster.kubeconfig_path)
+
+    assert isinstance(await auth.ssl_context(), ssl.SSLContext)
+    assert threads
+    assert threading.get_ident() not in threads
 
 
 @pytest.mark.parametrize(
