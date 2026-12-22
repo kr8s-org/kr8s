@@ -159,6 +159,27 @@ async def test_api_factory_with_kubeconfig(k8s_cluster, serviceaccount) -> None:
     assert p3.api is not k2
 
 
+async def test_api_factory_reuses_ready_api():
+    api = await kr8s.asyncio.api()
+    with patch.object(api, "async_version", wraps=api.async_version) as version:
+        for _ in range(3):
+            assert await kr8s.asyncio.api() is api
+    version.assert_not_called()
+
+
+async def test_api_failed_await_is_retried():
+    api = await kr8s.asyncio.api()
+    api._ready = False
+    with patch.object(
+        api, "_check_version", side_effect=[RuntimeError("boom"), None]
+    ) as check:
+        with pytest.raises(RuntimeError, match="boom"):
+            await api
+        await api
+        await api
+    assert check.call_count == 2
+
+
 def test_version_sync():
     api = kr8s.api()
     version = api.version()

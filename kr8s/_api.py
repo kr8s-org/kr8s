@@ -86,6 +86,8 @@ class Api:
         self._serviceaccount = kwargs.get("serviceaccount")
         self._session: httpx.AsyncClient | None = None
         self._timeout = None
+        # Set after the first successful await; a failed one is retried.
+        self._ready = False
         self.auth = KubeAuth(
             url=self._url,
             kubeconfig=self._kubeconfig,
@@ -106,8 +108,10 @@ class Api:
 
     def __await__(self):
         async def f():
-            await self.auth
-            await self._check_version()
+            if not self._ready:
+                await self.auth
+                await self._check_version()
+                self._ready = True
             return self
 
         return f().__await__()
