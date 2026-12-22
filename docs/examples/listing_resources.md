@@ -243,6 +243,10 @@ from kr8s.objects import Pod
 
 for pod in Pod.list(namespace="kube-system", raw=True):
     print(pod["metadata"]["name"])
+
+# Watch events carry raw dictionaries too (runs until interrupted)
+for event, pod in kr8s.watch("pods", namespace="kube-system", raw=True):
+    print(event, pod["metadata"]["name"])
 ```
 ````
 
@@ -260,6 +264,10 @@ from kr8s.asyncio.objects import Pod
 
 async for pod in Pod.list(namespace="kube-system", raw=True):
     print(pod["metadata"]["name"])
+
+# Watch events carry raw dictionaries too (runs until interrupted)
+async for event, pod in kr8s.asyncio.watch("pods", namespace="kube-system", raw=True):
+    print(event, pod["metadata"]["name"])
 ```
 ````
 

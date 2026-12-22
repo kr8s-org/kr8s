@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from functools import partial, update_wrapper
-from typing import Union, cast
+from typing import Literal, Union, cast, overload
 
 from . import asyncio, objects, portforward
 from ._api import ALL
@@ -102,22 +102,58 @@ class Api(_AsyncApi):
             ),
         )
 
-    def watch(  # type: ignore[override]
+    @overload  # type: ignore[override]
+    def watch(
         self,
         kind: str,
         namespace: str | None = None,
         label_selector: str | dict | None = None,
         field_selector: str | dict | None = None,
         since: str | None = None,
-    ) -> Generator[tuple[str, objects.APIObject]]:
+        raw: Literal[False] = False,
+    ) -> Generator[tuple[str, objects.APIObject]]: ...
+
+    @overload
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        *,
+        raw: Literal[True],
+    ) -> Generator[tuple[str, dict]]: ...
+
+    @overload
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        raw: bool = False,
+    ) -> Generator[tuple[str, objects.APIObject | dict]]: ...
+
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        raw: bool = False,
+    ) -> Generator[tuple[str, objects.APIObject | dict]]:
         yield from cast(
-            Generator[tuple[str, objects.APIObject]],
+            Generator[tuple[str, objects.APIObject | dict]],
             _as_sync_generator(self.async_watch)(
                 kind,
                 namespace=namespace,
                 label_selector=label_selector,
                 field_selector=field_selector,
                 since=since,
+                raw=raw,
             ),
         )
 

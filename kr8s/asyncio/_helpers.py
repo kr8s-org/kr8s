@@ -88,6 +88,7 @@ async def watch(
     field_selector: Optional[Union[str, dict]] = None,
     since: Optional[str] = None,
     api=None,
+    raw: bool = False,
     _asyncio=True,
 ):
     if api is None:
@@ -98,6 +99,7 @@ async def watch(
         label_selector=label_selector,
         field_selector=field_selector,
         since=since,
+        raw=raw,
     ):
         yield (t, o)
 

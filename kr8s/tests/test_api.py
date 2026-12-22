@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
+import json
 import queue
 import sys
 import threading
@@ -252,6 +253,61 @@ async def test_watch_pods(example_pod_spec, ns) -> None:
                     await anyio.sleep(0.1)
             elif event == "DELETED":
                 break
+
+
+async def test_watch_raw() -> None:
+    """Test watching with raw=True yields dictionaries, not APIObject instances."""
+    async for event, obj in kr8s.asyncio.watch(
+        "pods", namespace="kube-system", raw=True
+    ):
+        assert event == "ADDED"
+        assert isinstance(obj, dict)
+        assert not isinstance(obj, Pod)
+        assert obj["metadata"]["namespace"] == "kube-system"
+        break
+
+
+def test_watch_raw_sync() -> None:
+    """Test the sync version (kr8s.watch()) with raw=True."""
+    for event, obj in kr8s.watch("pods", namespace="kube-system", raw=True):
+        assert event == "ADDED"
+        assert isinstance(obj, dict)
+        assert not isinstance(obj, SyncPod)
+        break
+    api = kr8s.api()
+    for event, obj in api.watch("pods", namespace="kube-system", raw=True):
+        assert isinstance(obj, dict)
+        break
+
+
+async def test_watch_raw_resumes_after_410() -> None:
+    pod = {"kind": "Pod", "metadata": {"name": "a", "resourceVersion": "7"}}
+    gone = {"type": "ERROR", "object": {"kind": "Status", "code": 410}}
+    streams = [
+        [{"type": "ADDED", "object": pod}, gone],
+        [{"type": "MODIFIED", "object": pod}],
+    ]
+    params = []
+
+    class Response:
+        def __init__(self, events):
+            self.events = events
+
+        async def aiter_lines(self):
+            for event in self.events:
+                yield json.dumps(event)
+
+    @asynccontextmanager
+    async def get_kind(kind, **kwargs):
+        params.append(kwargs["params"])
+        yield None, Response(streams.pop(0))
+
+    api = await kr8s.asyncio.api()
+    with patch.object(api, "async_get_kind", get_kind):
+        events = [(t, o) async for t, o in api.async_watch("pods", raw=True)]
+    assert [t for t, _ in events] == ["ADDED", "MODIFIED"]
+    assert all(type(o) is dict for _, o in events)
+    assert params == [None, {"resourceVersion": "7"}]
 
 
 async def test_get_deployments() -> None:
