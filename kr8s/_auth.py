@@ -10,6 +10,7 @@ import ssl
 from typing import Optional, Union
 
 import anyio
+import anyio.to_thread
 
 from ._async_utils import NamedTemporaryFile, check_output
 from ._config import KubeConfigSet
@@ -96,19 +97,24 @@ class KubeAuth:
             ):
                 # If no cert information is provided, fall back to default verification
                 return True
-            sslcontext = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            if self._insecure_skip_tls_verify:
-                sslcontext.check_hostname = False
-                sslcontext.verify_mode = ssl.CERT_NONE
-            if self.client_key_file and self.client_cert_file:
-                sslcontext.load_cert_chain(
-                    certfile=self.client_cert_file,
-                    keyfile=self.client_key_file,
-                    password=None,
-                )
-            if self.server_ca_file:
-                sslcontext.load_verify_locations(cafile=self.server_ca_file)
-            return sslcontext
+            # Loading the certificates reads and parses files, so it runs in a
+            # worker thread to keep the event loop free.
+            return await anyio.to_thread.run_sync(self._build_ssl_context)
+
+    def _build_ssl_context(self) -> ssl.SSLContext:
+        sslcontext = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if self._insecure_skip_tls_verify:
+            sslcontext.check_hostname = False
+            sslcontext.verify_mode = ssl.CERT_NONE
+        if self.client_key_file and self.client_cert_file:
+            sslcontext.load_cert_chain(
+                certfile=self.client_cert_file,
+                keyfile=self.client_key_file,
+                password=None,
+            )
+        if self.server_ca_file:
+            sslcontext.load_verify_locations(cafile=self.server_ca_file)
+        return sslcontext
 
     @property
     def namespace(self) -> str:
