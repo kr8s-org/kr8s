@@ -393,9 +393,10 @@ class Api:
         if group:
             version = f"{group}/{version}"
         for resource in resources:
+            # parse_kind lowercases the kind.
             if (not version or version in resource["version"]) and (
                 kind == resource["name"]
-                or kind == resource["kind"]
+                or kind == resource["kind"].lower()
                 or kind == resource["singularName"]
                 or ("shortNames" in resource and kind in resource["shortNames"])
             ):
