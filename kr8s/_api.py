@@ -452,6 +452,8 @@ class Api:
             obj_cls = kind
         else:
             namespaced: bool | None = None
+            # The lookup may fail before it assigns plural.
+            plural: str | None = None
             try:
                 kind, plural, namespaced = await self.async_lookup_kind(kind)
             except ServerError as e:
