@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
@@ -440,6 +441,42 @@ async def test_nonexisting_resource_type():
     with pytest.raises(ValueError):
         async for _ in api.get("foo.bar.baz/v1"):
             pass
+
+
+@pytest.mark.parametrize(
+    "code, body, message, status",
+    [
+        (
+            500,
+            {"kind": "Status", "message": "webhook failed"},
+            "webhook failed",
+            {"kind": "Status", "message": "webhook failed"},
+        ),
+        (
+            409,
+            {"kind": "Status", "reason": "AlreadyExists"},
+            "409 Conflict",
+            {"kind": "Status", "reason": "AlreadyExists"},
+        ),
+        (
+            502,
+            "<html>Bad Gateway</html>",
+            "502 Bad Gateway",
+            "<html>Bad Gateway</html>",
+        ),
+    ],
+)
+async def test_server_error_reads_the_body(code, body, message, status):
+    api = await kr8s.asyncio.api()
+    content = {"json": body} if isinstance(body, dict) else {"text": body}
+    response = httpx.Response(
+        code, request=httpx.Request("GET", "https://example.com"), **content
+    )
+    with patch.object(api._session, "request", AsyncMock(return_value=response)):
+        with pytest.raises(kr8s.ServerError, match=message) as e:
+            async with api.call_api("GET", version="v1", url="pods"):
+                pass  # pragma: no cover
+    assert e.value.status == status
 
 
 @pytest.mark.parametrize(

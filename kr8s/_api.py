@@ -60,6 +60,18 @@ def _httpx_ws_exception_fixer():
         raise exc
 
 
+def _server_error(exc: httpx.HTTPStatusError) -> ServerError:
+    """Build a ServerError from an error response and its Status body."""
+    try:
+        status = exc.response.json()
+    except json.JSONDecodeError:
+        status = None
+    if not isinstance(status, dict):
+        return ServerError(str(exc), status=exc.response.text, response=exc.response)
+    message = status.get("message") or str(exc)
+    return ServerError(message, status=status, response=exc.response)
+
+
 class Api:
     """A kr8s object for interacting with the Kubernetes API.
 
@@ -211,23 +223,7 @@ class Api:
                     await self._create_session()
                     continue
                 else:
-                    if e.response.status_code >= 400 and e.response.status_code < 500:
-                        try:
-                            error = e.response.json()
-                            error_message = error["message"]
-                        except json.JSONDecodeError:
-                            error = e.response.text
-                            error_message = str(e)
-                        raise ServerError(
-                            error_message, status=error, response=e.response
-                        ) from e
-                    elif e.response.status_code >= 500:
-                        raise ServerError(
-                            str(e),
-                            status=str(e.response.status_code),
-                            response=e.response,
-                        ) from e
-                    raise
+                    raise _server_error(e) from e
             except ssl.SSLCertVerificationError:
                 # In some rare edge cases the SSL verification fails, so we try again
                 # a few times before giving up.
