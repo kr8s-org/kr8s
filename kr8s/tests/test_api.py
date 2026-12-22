@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
 import queue
+import ssl
 import sys
 import threading
 import warnings
@@ -433,6 +434,82 @@ async def test_unauthorized_in_caller_block_not_retried() -> None:
                     unauthorized.raise_for_status()
     assert send.await_count == 1
     reauthenticate.assert_not_awaited()
+
+
+def _unauthorized(**kwargs) -> httpx.Response:
+    return httpx.Response(401, request=httpx.Request("GET", "https://example.com"))
+
+
+async def test_reauthenticate_keeps_requests_in_flight() -> None:
+    api = await kr8s.asyncio.api()
+    held = api._session
+    assert held is not None
+    send = held.request
+    arrived, release = anyio.Event(), anyio.Event()
+
+    async def request(**kwargs) -> httpx.Response:
+        if arrived.is_set():
+            return _unauthorized()
+        arrived.set()
+        await release.wait()
+        return await send(**kwargs)
+
+    with patch.object(held, "request", request):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(api.version)
+            await arrived.wait()
+            await api.version()
+            assert api._session is not held
+            assert not held.is_closed
+            release.set()
+    assert held.is_closed
+
+
+async def test_concurrent_401s_reauthenticate_once() -> None:
+    api = await kr8s.asyncio.api()
+    arrived = 0
+    all_arrived = anyio.Event()
+
+    async def unauthorized(**kwargs) -> httpx.Response:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 4:
+            all_arrived.set()
+        await all_arrived.wait()
+        return _unauthorized()
+
+    with patch.object(api._session, "request", unauthorized):
+        with patch.object(api.auth, "reauthenticate", AsyncMock()) as reauthenticate:
+            async with anyio.create_task_group() as tg:
+                for _ in range(4):
+                    tg.start_soon(api.version)
+    assert reauthenticate.await_count == 1
+
+
+async def test_ssl_verification_error_renews_session() -> None:
+    api = await kr8s.asyncio.api()
+    held = api._session
+    assert held is not None
+    failing = AsyncMock(side_effect=ssl.SSLCertVerificationError())
+    with patch.object(held, "request", failing):
+        assert await api.version()
+    assert failing.await_count == 1
+    assert api._session is not held
+    assert held.is_closed
+
+
+async def test_stream_error_raises_server_error() -> None:
+    api = await kr8s.asyncio.api()
+    with pytest.raises(kr8s.ServerError, match="not found") as e:
+        async with api.call_api(
+            "GET",
+            version="v1",
+            namespace="default",
+            url="pods/kr8s-absent/log",
+            stream=True,
+        ):
+            pass  # pragma: no cover
+    assert e.value.response.status_code == 404
 
 
 async def test_lookup_kind():
