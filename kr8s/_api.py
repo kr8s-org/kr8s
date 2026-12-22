@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from importlib.metadata import version as metadata_version
 from typing import (
     TYPE_CHECKING,
+    Literal,
+    overload,
 )
 
 import anyio
@@ -626,6 +628,40 @@ class Api:
                 else:
                     continue_paging = False
 
+    @overload
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        raw: Literal[False] = False,
+    ) -> AsyncGenerator[tuple[str, APIObject]]: ...
+
+    @overload
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        *,
+        raw: Literal[True],
+    ) -> AsyncGenerator[tuple[str, dict]]: ...
+
+    @overload
+    def watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        raw: bool = False,
+    ) -> AsyncGenerator[tuple[str, APIObject | dict]]: ...
+
     async def watch(
         self,
         kind: str,
@@ -633,16 +669,67 @@ class Api:
         label_selector: str | dict | None = None,
         field_selector: str | dict | None = None,
         since: str | None = None,
-    ) -> AsyncGenerator[tuple[str, APIObject]]:
-        """Watch a Kubernetes resource."""
+        raw: bool = False,
+    ) -> AsyncGenerator[tuple[str, APIObject | dict]]:
+        """Watch a Kubernetes resource.
+
+        Args:
+            kind: The kind of resource to watch.
+            namespace: The namespace to watch the resource in.
+            label_selector: The label selector to filter the resources by.
+            field_selector: The field selector to filter the resources by.
+            since: The resourceVersion to start the watch from.
+            raw: If True, yield raw dictionaries instead of APIObject instances, default False.
+
+        Returns:
+            The event type and the resource of each event.
+        """
         async for t, object in self.async_watch(
             kind,
             namespace=namespace,
             label_selector=label_selector,
             field_selector=field_selector,
             since=since,
+            raw=raw,
         ):
             yield t, object
+
+    @overload
+    def async_watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        allow_unknown_type: bool = True,
+        raw: Literal[False] = False,
+    ) -> AsyncGenerator[tuple[str, APIObject]]: ...
+
+    @overload
+    def async_watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        allow_unknown_type: bool = True,
+        *,
+        raw: Literal[True],
+    ) -> AsyncGenerator[tuple[str, dict]]: ...
+
+    @overload
+    def async_watch(
+        self,
+        kind: str,
+        namespace: str | None = None,
+        label_selector: str | dict | None = None,
+        field_selector: str | dict | None = None,
+        since: str | None = None,
+        allow_unknown_type: bool = True,
+        raw: bool = False,
+    ) -> AsyncGenerator[tuple[str, APIObject | dict]]: ...
 
     async def async_watch(
         self,
@@ -652,7 +739,8 @@ class Api:
         field_selector: str | dict | None = None,
         since: str | None = None,
         allow_unknown_type: bool = True,
-    ) -> AsyncGenerator[tuple[str, APIObject]]:
+        raw: bool = False,
+    ) -> AsyncGenerator[tuple[str, APIObject | dict]]:
         """Watch a Kubernetes resource."""
         while True:
             restart_watch = False
@@ -680,6 +768,10 @@ class Api:
                             f"Got 410 Gone: Restarting watch of {kind} at resourceVersion {since}"
                         )
                         break
+                    if raw:
+                        since = event["object"]["metadata"]["resourceVersion"]
+                        yield event["type"], event["object"]
+                        continue
                     obj = obj_cls(event["object"], api=self)
                     since = obj.metadata.resourceVersion
                     yield event["type"], obj
