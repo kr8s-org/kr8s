@@ -181,6 +181,22 @@ async def test_pod_wait_ready(example_pod_spec):
     await pod.wait("delete")
 
 
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(None, id="no-status"),
+        pytest.param({"conditions": None}, id="null-conditions"),
+        pytest.param({}, id="empty-status"),
+        pytest.param({"conditions": []}, id="empty-conditions"),
+    ],
+)
+async def test_wait_condition_empty_status(example_pod_spec, status):
+    pod = await Pod(example_pod_spec)
+    if status is not None:
+        pod.raw["status"] = status
+    assert not await pod._test_conditions(["condition=Established"])
+
+
 async def test_pod_missing_await_error(example_pod_spec):
     pod = Pod(example_pod_spec)  # We intentionally forget to await here
     assert pod._api is None
