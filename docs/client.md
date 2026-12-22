@@ -126,7 +126,7 @@ print(version)
 
 All API calls are made by `httpx` under the hood. There may be cases where you want to manually control the timeout of these requests, especially when interacting with clusters under a heavy load or are some distance away.
 
-To set the timeout you can set the `.timeout` attribute on the API object. This value can be set to anything that the `timeout` keyword argument in `httpx` accepts.
+To set the timeout you can pass `timeout` when creating the API object, or set the `.timeout` attribute on it later. This value can be set to anything that the `timeout` keyword argument in `httpx` accepts. The argument also covers the version check that the API object makes when it is created, which happens before the attribute can be set. Watches always wait without a timeout.
 
 `````{tab-set}
 
@@ -135,8 +135,8 @@ To set the timeout you can set the `.timeout` attribute on the API object. This 
 ```python
 import kr8s
 
-api = kr8s.api()
-api.timeout = 10  # Set the default timeout for all calls to 10 seconds
+api = kr8s.api(timeout=10)  # Set the default timeout for all calls to 10 seconds
+api.timeout = 20  # Change it later
 ```
 ````
 
@@ -145,8 +145,8 @@ api.timeout = 10  # Set the default timeout for all calls to 10 seconds
 ```python
 import kr8s
 
-api = await kr8s.asyncio.api()
-api.timeout = 10  # Set the default timeout for all calls to 10 seconds
+api = await kr8s.asyncio.api(timeout=10)  # Set the default timeout for all calls to 10 seconds
+api.timeout = 20  # Change it later
 ```
 ````
 
