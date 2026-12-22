@@ -754,6 +754,7 @@ class Api:
     async def async_create(self, resources: list[APIObject]):
         async with anyio.create_task_group() as tg:
             for resource in resources:
+                resource.api = self
                 tg.start_soon(resource.async_create)
 
     async def create(self, resources: list[APIObject]):
