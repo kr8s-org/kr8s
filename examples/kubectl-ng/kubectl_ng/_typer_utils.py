@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD 3-Clause License
 
 import asyncio
+import inspect
 from contextlib import suppress
 from functools import wraps
 
@@ -18,7 +19,7 @@ def _typer_async(f):
 
 
 def register(app, func, alias=None):
-    if asyncio.iscoroutinefunction(func):
+    if inspect.iscoroutinefunction(func):
         func = _typer_async(func)
     if isinstance(func, typer.Typer):
         assert alias, "Typer subcommand must have an alias."
