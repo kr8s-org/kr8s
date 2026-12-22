@@ -16,8 +16,8 @@ If the cachetools package gets support for asyncio then we can remove these help
 use cachetools directly. See https://github.com/tkem/cachetools/issues/222 for status on this.
 """
 
-import asyncio
 import functools
+import inspect
 from collections.abc import MutableMapping
 from contextlib import AbstractContextManager
 from typing import Any, Callable, Optional, Protocol, TypeVar
@@ -78,7 +78,7 @@ def cached(
     lock = lock or NullContext()
 
     def decorator(func):
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
 
             async def wrapper(*args, **kwargs):
                 k = key(*args, **kwargs)
@@ -142,7 +142,7 @@ def cachedmethod(
     lock = lock or (lambda _: NullContext())
 
     def decorator(method):
-        if asyncio.iscoroutinefunction(method):
+        if inspect.iscoroutinefunction(method):
 
             async def wrapper(self, *args, **kwargs):
                 method_cache = cache(self)
