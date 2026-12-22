@@ -775,18 +775,21 @@ async def test_node_taint():
     node = nodes[0]
     assert isinstance(node, Node)
 
-    # Remove existing taints just in case they still exist
-    for taint in node.taints:
-        await node.taint(key=taint["key"], value=taint["value"], effect="NoSchedule-")
-    assert not node.taints
+    # Remove our taints even on failure; a leftover NoSchedule taint blocks later pods.
+    ours = {"key1", "key2"}
 
-    await node.taint(key="key1", value="value1", effect="NoSchedule")
-    await node.taint(key="key2", value="value2", effect="NoSchedule")
-    assert len(node.taints) == 2
+    async def remove_ours():
+        for key in ours & {taint["key"] for taint in node.taints}:
+            await node.taint(key=key, value="", effect="NoSchedule-")
 
-    await node.taint(key="key1", value="value1", effect="NoSchedule-")
-    await node.taint(key="key2", value="value2", effect="NoSchedule-")
-    assert not node.taints
+    await remove_ours()
+    try:
+        await node.taint(key="key1", value="value1", effect="NoSchedule")
+        await node.taint(key="key2", value="value2", effect="NoSchedule")
+        assert ours <= {taint["key"] for taint in node.taints}
+    finally:
+        await remove_ours()
+    assert not ours & {taint["key"] for taint in node.taints}
 
     with pytest.raises(NotFoundError):
         await node.taint(key="key123", value="value1", effect="NoSchedule-")
