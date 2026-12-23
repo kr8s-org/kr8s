@@ -380,7 +380,7 @@ async def test_api_resources_cache(caplog: pytest.LogCaptureFixture) -> None:
     assert caplog.text.count('/apis/ "HTTP/1.1 200 OK"') == 1
 
 
-async def test_api_timeout() -> None:
+async def test_api_timeout(ns) -> None:
     from httpx import Timeout
 
     api = await kr8s.asyncio.api()
@@ -395,9 +395,14 @@ async def test_api_timeout() -> None:
     await api.version()
     assert api._session.timeout.read == 30
 
-    api.timeout = 0.00001
+    # A fast response can arrive inside a tiny timeout. A watch in an
+    # empty namespace sends nothing, so the read always times out.
+    api.timeout = 0.5
     with pytest.raises(APITimeoutError):
-        await api.version()
+        async with api.call_api(
+            "GET", url="pods", namespace=ns, params={"watch": "true"}
+        ):
+            pass  # pragma: no cover
 
 
 async def test_lookup_kind():
