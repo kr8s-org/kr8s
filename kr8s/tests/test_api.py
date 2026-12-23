@@ -182,6 +182,31 @@ def test_helper_version() -> None:
     assert "major" in version
 
 
+@pytest.mark.parametrize("path", ["/readyz", "/livez", "/healthz"])
+async def test_call_api_health_endpoint(path) -> None:
+    # The API server answers 404 for these paths with a trailing slash.
+    api = await kr8s.asyncio.api()
+    async with api.call_api("GET", version="", base=path) as response:
+        assert response.text == "ok"
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({"version": "", "base": "/readyz"}, "/readyz"),
+        ({"version": "v1"}, "/api/v1"),
+        ({"version": "v1", "url": "pods"}, "/api/v1/pods"),
+        (
+            {"version": "apps/v1", "namespace": "ns", "url": "deployments"},
+            "/apis/apps/v1/namespaces/ns/deployments",
+        ),
+    ],
+)
+async def test_construct_url(kwargs, expected) -> None:
+    api = await kr8s.asyncio.api()
+    assert api._construct_url(**kwargs) == expected
+
+
 async def test_concurrent_api_creation() -> None:
     async def get_api():
         api = await kr8s.asyncio.api()
@@ -375,9 +400,9 @@ async def test_api_resources_cache(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level("INFO")
     api = await kr8s.asyncio.api()
     await api.api_resources()
-    assert caplog.text.count('/apis/ "HTTP/1.1 200 OK"') == 1
+    assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
     await api.api_resources()
-    assert caplog.text.count('/apis/ "HTTP/1.1 200 OK"') == 1
+    assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
 
 
 async def test_api_timeout() -> None:
