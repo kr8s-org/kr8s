@@ -1129,8 +1129,30 @@ async def test_pod_exec_error(ubuntu_pod):
     assert ex.args == ["date", "foo"]
     assert b"invalid date" in ex.stderr
     assert ex.returncode == 1
+    assert ex.error and "non-zero exit code" in ex.error
 
-    with pytest.raises(ExecError):
+    with pytest.raises(ExecError, match="status 1: .*non-zero exit code"):
+        ex.check_returncode()
+
+
+async def test_pod_exec_not_found_keeps_the_reason(ubuntu_pod):
+    # A command that cannot start writes nothing to stdout or stderr: the
+    # API server says why only on the error channel.
+    ex = await ubuntu_pod.exec(["no-such-command"], check=False)
+    assert ex.stdout == b""
+    assert ex.stderr == b""
+    assert ex.returncode != 0
+    assert ex.error and "no-such-command" in ex.error
+    with pytest.raises(ExecError, match="no-such-command"):
+        ex.check_returncode()
+
+    ex = await ubuntu_pod.exec(["true"])
+    assert ex.error is None
+
+
+def test_completed_exec_check_returncode_without_error():
+    ex = CompletedExec(args=["false"], stdout=b"", stderr=b"", returncode=2)
+    with pytest.raises(ExecError, match=r"exited with status 2$"):
         ex.check_returncode()
 
 

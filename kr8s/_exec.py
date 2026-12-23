@@ -50,6 +50,7 @@ class Exec:
         self.stdout = b""
         self.stderr = b""
         self.returncode: int
+        self.error: str | None = None
         self.check = check
 
     @asynccontextmanager
@@ -101,15 +102,14 @@ class Exec:
                             self.returncode = 0
                             break
                         # Extract return code from details
-                        if "details" in error and "causes" in error["details"]:
-                            for cause in error["details"]["causes"]:
-                                if "reason" in cause and cause["reason"] == "ExitCode":
-                                    self.returncode = int(cause["message"])
-                                    break
-                        else:
-                            self.returncode = 1
+                        self.returncode = 1
+                        for cause in error.get("details", {}).get("causes", []):
+                            if cause.get("reason") == "ExitCode":
+                                self.returncode = int(cause["message"])
+                                break
+                        self.error = error["message"]
                         if self.check:
-                            raise ExecError(error["message"])
+                            raise ExecError(self.error)
                         break
                     else:
                         raise ExecError(
@@ -126,6 +126,7 @@ class Exec:
             stdout=self.stdout,
             stderr=self.stderr,
             returncode=self.returncode,
+            error=self.error,
         )
 
 
@@ -134,13 +135,25 @@ class CompletedExec:
     """Result of an Exec command.
 
     Similar to subprocess.CompletedProcess.
+
+    Attributes:
+        args: The command that was run.
+        stdout: What the command wrote to stdout, if captured.
+        stderr: What the command wrote to stderr, if captured.
+        returncode: The exit status of the command.
+        error: The message the API server sent with a failure, such as why
+            the command could not start. ``None`` when the command succeeded.
     """
 
     args: str | list[str]
     stdout: bytes
     stderr: bytes
     returncode: int
+    error: str | None = None
 
     def check_returncode(self) -> None:
         if self.returncode != 0:
-            raise ExecError(f"Command {self.args} exited with status {self.returncode}")
+            message = f"Command {self.args} exited with status {self.returncode}"
+            if self.error:
+                message = f"{message}: {self.error}"
+            raise ExecError(message)
