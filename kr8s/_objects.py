@@ -46,6 +46,7 @@ from kr8s.portforward import LocalPortType
 from kr8s.portforward import PortForward as SyncPortForward
 
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
+WAIT_REWATCH_DELAY = 1
 
 
 class APIObject:
@@ -674,16 +675,26 @@ class APIObject:
             conditions = [conditions]
 
         with anyio.fail_after(timeout):
-            try:
-                await self.async_refresh()
-            except NotFoundError:
-                if set(conditions) == {"delete"}:
-                    return
-            if await self._test_conditions(conditions, mode=mode):
-                return
-            async for _ in self.async_watch():
+            # The API server ends a watch after its request timeout and when
+            # it restarts, so refresh and watch again until the conditions
+            # hold or the timeout expires.
+            while True:
+                try:
+                    await self.async_refresh()
+                except NotFoundError:
+                    if set(conditions) == {"delete"}:
+                        return
                 if await self._test_conditions(conditions, mode=mode):
                     return
+                watched = False
+                async for _ in self.async_watch():
+                    watched = True
+                    if await self._test_conditions(conditions, mode=mode):
+                        return
+                if not watched:
+                    # A watch that ends with no event at all would
+                    # otherwise turn this loop into a busy loop.
+                    await anyio.sleep(WAIT_REWATCH_DELAY)
 
     async def annotate(self, annotations: dict | None = None, **kwargs) -> None:
         """Annotate this object in Kubernetes."""

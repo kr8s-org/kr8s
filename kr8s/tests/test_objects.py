@@ -7,6 +7,7 @@ import pathlib
 import platform
 import tempfile
 import time
+import uuid
 from contextlib import suppress
 from unittest import mock
 
@@ -1180,6 +1181,55 @@ async def test_configmap_exec_raises():
     )
     with pytest.raises(NotImplementedError):
         await cm.exec(["date"])
+
+
+async def test_wait_outlasts_an_ended_watch(ns):
+    cm = await ConfigMap(
+        {
+            "metadata": {
+                "name": f"wait-watch-end-{uuid.uuid4().hex[:8]}",
+                "namespace": ns,
+                "labels": {"ready": "false"},
+            }
+        }
+    )
+    await cm.create()
+    try:
+        await _wait_outlasts_an_ended_watch(cm)
+    finally:
+        await cm.delete()
+    await cm.wait("delete", timeout=10)
+
+
+async def _wait_outlasts_an_ended_watch(cm):
+    other = await ConfigMap.get(cm.name, namespace=cm.namespace)
+    watches = 0
+
+    # What async_wait sees when the API server ends the watch.
+    async def watch_ends_at_once():
+        return
+        yield  # pragma: no cover
+
+    async def watch_ends_then_label():
+        nonlocal watches
+        watches += 1
+        if watches == 2:
+            await other.label(ready="true")
+        return
+        yield  # pragma: no cover
+
+    with mock.patch.object(cm, "async_watch", watch_ends_at_once):
+        with mock.patch.object(cm, "async_refresh", wraps=cm.async_refresh) as refresh:
+            with pytest.raises(TimeoutError):
+                await cm.wait("jsonpath='{.metadata.labels.ready}'=never", timeout=2)
+    # Watches that end with no event wait between attempts, not spin.
+    assert 1 <= refresh.await_count <= 3
+    with mock.patch.object(cm, "async_watch", watch_ends_then_label):
+        with mock.patch.object(cm, "async_refresh", wraps=cm.async_refresh) as refresh:
+            await cm.wait("jsonpath='{.metadata.labels.ready}'=true", timeout=10)
+    assert watches == 2
+    # One refresh before each watch, and one after the second watch ends.
+    assert refresh.await_count == 3
 
 
 async def test_configmap_data(ns):
