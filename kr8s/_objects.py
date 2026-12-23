@@ -46,6 +46,11 @@ from kr8s.portforward import LocalPortType
 from kr8s.portforward import PortForward as SyncPortForward
 
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
+PATCH_CONTENT_TYPES = {
+    "json": "application/json-patch+json",
+    "merge": "application/merge-patch+json",
+    "strategic": "application/strategic-merge-patch+json",
+}
 
 
 class APIObject:
@@ -452,19 +457,46 @@ class APIObject:
                 ) from e
             raise e
 
-    async def patch(self, patch, *, subresource=None, type=None) -> None:
-        """Patch this object in Kubernetes."""
+    async def patch(
+        self,
+        patch,
+        *,
+        subresource=None,
+        type: Literal["json", "merge", "strategic"] | None = None,
+    ) -> None:
+        """Patch this object in Kubernetes.
+
+        Args:
+            patch: The patch to apply.
+            subresource: The subresource to patch, such as ``"status"``.
+            type: The patch type, as for ``kubectl patch --type``.
+                ``"merge"`` (the default) for a JSON merge patch,
+                ``"json"`` for a JSON patch (a list of operations), or
+                ``"strategic"`` for a strategic merge patch.
+                Custom resources do not support ``"strategic"``.
+
+        Raises:
+            ValueError: If ``type`` is not one of the above.
+        """
         await self.async_patch(patch, subresource=subresource, type=type)
 
     async def async_patch(
-        self, patch: dict | list, *, subresource=None, type=None
+        self,
+        patch: dict | list,
+        *,
+        subresource=None,
+        type: Literal["json", "merge", "strategic"] | None = None,
     ) -> None:
         """Patch this object in Kubernetes."""
         url = f"{self.endpoint}/{self.name}"
-        if type == "json":
-            headers = {"Content-Type": "application/json-patch+json"}
-        else:
-            headers = {"Content-Type": "application/merge-patch+json"}
+        try:
+            content_type = PATCH_CONTENT_TYPES[type or "merge"]
+        except KeyError:
+            raise ValueError(
+                f"Unknown patch type {type!r}, "
+                f"expected one of {', '.join(sorted(PATCH_CONTENT_TYPES))}"
+            ) from None
+        headers = {"Content-Type": content_type}
         if subresource:
             url = f"{url}/{subresource}"
         try:
@@ -981,7 +1013,13 @@ class APIObjectSyncMixin(APIObject):
     def refresh(self) -> None:  # type: ignore[override]
         return as_sync_func(self.async_refresh)()
 
-    def patch(self, patch, *, subresource=None, type=None) -> None:  # type: ignore[override]
+    def patch(  # type: ignore[override]
+        self,
+        patch,
+        *,
+        subresource=None,
+        type: Literal["json", "merge", "strategic"] | None = None,
+    ) -> None:
         return as_sync_func(self.async_patch)(patch, subresource=subresource, type=type)
 
     def scale(self, replicas=None) -> None:  # type: ignore[override]
