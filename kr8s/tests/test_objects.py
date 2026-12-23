@@ -1230,24 +1230,27 @@ async def test_pod_errors(bad_pod_spec):
         await pod.create()
 
 
+def _system_pod_names(pods):
+    # Pods of earlier tests' namespaces terminate between the two calls.
+    return sorted(p.name for p in pods if p.namespace == "kube-system")
+
+
 async def test_pod_list():
     pods1 = [pod async for pod in kr8s.asyncio.get("pods", namespace=kr8s.ALL)]
     pods2 = [pod async for pod in Pod.list(namespace=kr8s.ALL)]
-    assert pods1 and pods2
-    assert len(pods1) == len(pods2)
     assert all(isinstance(p, Pod) for p in pods1)
     assert all(isinstance(p, Pod) for p in pods2)
-    assert {p.name for p in pods1} == {p.name for p in pods2}
+    assert _system_pod_names(pods1)
+    assert _system_pod_names(pods1) == _system_pod_names(pods2)
 
 
 def test_pod_list_sync():
     pods1 = [*kr8s.get("pods", namespace=kr8s.ALL)]
     pods2 = [*SyncPod.list(namespace=kr8s.ALL)]
-    assert pods1 and pods2
-    assert len(pods1) == len(pods2)
     assert all(isinstance(p, SyncPod) for p in pods1)
     assert all(isinstance(p, SyncPod) for p in pods2)
-    assert {p.name for p in pods1} == {p.name for p in pods2}
+    assert _system_pod_names(pods1)
+    assert _system_pod_names(pods1) == _system_pod_names(pods2)
 
 
 async def test_pod_list_api():
