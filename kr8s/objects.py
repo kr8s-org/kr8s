@@ -18,7 +18,7 @@ import httpx
 
 from ._async_utils import as_sync_func, as_sync_generator
 from ._exec import CompletedExec
-from ._objects import APIObjectSyncMixin
+from ._objects import APIObjectSyncMixin, _RolloutMixin
 from ._objects import (
     Binding as _Binding,
 )
@@ -349,11 +349,22 @@ class ControllerRevision(APIObjectSyncMixin, _ControllerRevision):
     __doc__ = _ControllerRevision.__doc__
 
 
-class DaemonSet(APIObjectSyncMixin, _DaemonSet):
+class _RolloutSyncMixin(APIObjectSyncMixin, _RolloutMixin):
+    def rolled_out(self) -> bool:  # type: ignore[override]
+        return as_sync_func(self.async_rolled_out)()
+
+    def wait_rolled_out(self, timeout=None) -> None:  # type: ignore[override]
+        return as_sync_func(self.async_wait_rolled_out)(timeout=timeout)
+
+    def restart(self) -> None:  # type: ignore[override]
+        return as_sync_func(self.async_restart)()
+
+
+class DaemonSet(_RolloutSyncMixin, _DaemonSet):
     __doc__ = _DaemonSet.__doc__
 
 
-class Deployment(APIObjectSyncMixin, _Deployment):
+class Deployment(_RolloutSyncMixin, _Deployment):
 
     def pods(self) -> list[Pod]:  # type: ignore[override]
         return cast(list[Pod], as_sync_func(self.async_pods)())
@@ -366,7 +377,7 @@ class ReplicaSet(APIObjectSyncMixin, _ReplicaSet):
     __doc__ = _ReplicaSet.__doc__
 
 
-class StatefulSet(APIObjectSyncMixin, _StatefulSet):
+class StatefulSet(_RolloutSyncMixin, _StatefulSet):
     __doc__ = _StatefulSet.__doc__
 
 

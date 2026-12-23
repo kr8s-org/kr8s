@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import pathlib
 import re
 import sys
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from typing import (
     Any,
     BinaryIO,
@@ -38,7 +39,11 @@ from kr8s._data_utils import (
     list_dict_unpack,
     xdict,
 )
-from kr8s._exceptions import NotFoundError, ServerError
+from kr8s._exceptions import (
+    NotFoundError,
+    ProgressDeadlineExceededError,
+    ServerError,
+)
 from kr8s._exec import CompletedExec, Exec
 from kr8s._types import SpecType, SupportsKeysAndGetItem
 from kr8s.asyncio.portforward import PortForward as AsyncPortForward
@@ -46,6 +51,7 @@ from kr8s.portforward import LocalPortType
 from kr8s.portforward import PortForward as SyncPortForward
 
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
+ROLLOUT_REWATCH_DELAY = 1
 
 
 class APIObject:
@@ -1871,7 +1877,111 @@ class ControllerRevision(APIObject):
     namespaced = True
 
 
-class DaemonSet(APIObject):
+class _RolloutMixin(APIObject):
+    """Rollout status and restart, as ``kubectl rollout`` has them."""
+
+    # Each workload kind defines its own rule, as kubectl's status viewers do.
+    _rollout_done: Callable[[], bool]
+
+    async def rolled_out(self) -> bool:
+        """Check if the latest rollout has finished, as ``kubectl rollout status``.
+
+        Every replica runs the current Pod template and is available, and the
+        controller has seen the latest spec.
+
+        Raises:
+            ValueError: If the update strategy is not ``RollingUpdate``, which
+                ``kubectl rollout status`` refuses too.
+            ProgressDeadlineExceededError: If a Deployment exceeded its
+                progress deadline.
+        """
+        return await self.async_rolled_out()
+
+    async def async_rolled_out(self) -> bool:
+        await self.async_refresh()
+        return self._rollout_done()
+
+    async def wait_rolled_out(self, timeout: int | float | None = None) -> None:
+        """Wait for the latest rollout to finish, as ``kubectl rollout status``.
+
+        Args:
+            timeout: Seconds to wait before raising ``TimeoutError``.
+                ``None`` waits with no limit.
+
+        Raises:
+            ValueError: If the update strategy is not ``RollingUpdate``.
+            TimeoutError: If the timeout expires.
+            ProgressDeadlineExceededError: If a Deployment exceeded its
+                progress deadline. It is a subclass of ``TimeoutError``.
+        """
+        return await self.async_wait_rolled_out(timeout=timeout)
+
+    async def async_wait_rolled_out(self, timeout: int | float | None = None) -> None:
+        with anyio.fail_after(timeout):
+            # The API server ends a watch after its request timeout, so
+            # refresh and watch again until the rollout is done.
+            while True:
+                if await self.async_rolled_out():
+                    return
+                watched = False
+                async for _ in self.async_watch():
+                    watched = True
+                    if self._rollout_done():
+                        return
+                if not watched:
+                    # A watch that ends with no event at all would
+                    # otherwise turn this loop into a busy loop.
+                    await anyio.sleep(ROLLOUT_REWATCH_DELAY)
+
+    async def restart(self) -> None:
+        """Restart every Pod, as ``kubectl rollout restart`` does.
+
+        This sets the ``kubectl.kubernetes.io/restartedAt`` annotation on
+        the Pod template, which starts a new rollout.
+
+        Raises:
+            ValueError: If the Deployment is paused, which
+                ``kubectl rollout restart`` refuses too.
+        """
+        return await self.async_restart()
+
+    async def async_restart(self) -> None:
+        await self.async_refresh()
+        if self.raw["spec"].get("paused"):
+            raise ValueError(
+                f"Cannot restart paused {self.kind} {self.name}, resume it first"
+            )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        await self.async_patch(
+            {
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "annotations": {
+                                "kubectl.kubernetes.io/restartedAt": now.isoformat(
+                                    timespec="seconds"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+    def _require_rolling_update(self) -> None:
+        strategy = self.raw["spec"].get("updateStrategy", {}).get("type")
+        if strategy != "RollingUpdate":
+            raise ValueError(
+                f"Rollout status is only available for the RollingUpdate "
+                f"strategy, not {strategy}"
+            )
+
+    def _generation_observed(self) -> bool:
+        observed = self.raw.get("status", {}).get("observedGeneration", 0)
+        return observed > 0 and self.raw["metadata"]["generation"] <= observed
+
+
+class DaemonSet(_RolloutMixin):
     """A Kubernetes DaemonSet."""
 
     version = "apps/v1"
@@ -1881,8 +1991,19 @@ class DaemonSet(APIObject):
     singular = "daemonset"
     namespaced = True
 
+    def _rollout_done(self) -> bool:
+        # kubectl: DaemonSetStatusViewer in rollout_status.go
+        self._require_rolling_update()
+        status = self.raw.get("status", {})
+        desired = status.get("desiredNumberScheduled", 0)
+        return (
+            self._generation_observed()
+            and status.get("updatedNumberScheduled", 0) >= desired
+            and status.get("numberAvailable", 0) >= desired
+        )
 
-class Deployment(APIObject):
+
+class Deployment(_RolloutMixin):
     """A Kubernetes Deployment."""
 
     version = "apps/v1"
@@ -1892,6 +2013,25 @@ class Deployment(APIObject):
     singular = "deployment"
     namespaced = True
     scalable = True
+
+    def _rollout_done(self) -> bool:
+        # kubectl: DeploymentStatusViewer in rollout_status.go
+        if not self._generation_observed():
+            return False
+        status = self.raw.get("status", {})
+        progressing = list_dict_unpack(
+            status.get("conditions", []), key="type", value="reason"
+        ).get("Progressing")
+        if progressing == "ProgressDeadlineExceeded":
+            raise ProgressDeadlineExceededError(
+                f"Deployment {self.name} exceeded its progress deadline"
+            )
+        updated = status.get("updatedReplicas", 0)
+        return (
+            updated >= self.raw["spec"].get("replicas", 1)
+            and status.get("replicas", 0) <= updated
+            and status.get("availableReplicas", 0) >= updated
+        )
 
     async def ready_pods(self) -> list[Pod]:
         """Return a list of Pods for this Deployment."""
@@ -1950,7 +2090,7 @@ class ReplicaSet(APIObject):
     scalable = True
 
 
-class StatefulSet(APIObject):
+class StatefulSet(_RolloutMixin):
     """A Kubernetes StatefulSet."""
 
     version = "apps/v1"
@@ -1960,6 +2100,23 @@ class StatefulSet(APIObject):
     singular = "statefulset"
     namespaced = True
     scalable = True
+
+    def _rollout_done(self) -> bool:
+        # kubectl: StatefulSetStatusViewer in rollout_status.go
+        self._require_rolling_update()
+        if not self._generation_observed():
+            return False
+        spec, status = self.raw["spec"], self.raw.get("status", {})
+        replicas = spec.get("replicas", 1)
+        if status.get("readyReplicas", 0) < replicas:
+            return False
+        rolling_update = spec["updateStrategy"].get("rollingUpdate")
+        if rolling_update is not None:
+            partition = rolling_update.get("partition")
+            if partition is None:
+                return True
+            return status.get("updatedReplicas", 0) >= replicas - partition
+        return status.get("updateRevision") == status.get("currentRevision")
 
 
 ## autoscaling/v1 objects

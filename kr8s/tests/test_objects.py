@@ -18,11 +18,13 @@ import yaml
 import kr8s
 from kr8s._api import Api
 from kr8s._async_utils import anext
+from kr8s._data_utils import dict_to_selector
 from kr8s._exceptions import NotFoundError
 from kr8s._exec import CompletedExec, ExecError
 from kr8s.asyncio.objects import (
     APIObject,
     ConfigMap,
+    DaemonSet,
     Deployment,
     Ingress,
     Node,
@@ -30,6 +32,7 @@ from kr8s.asyncio.objects import (
     Pod,
     Secret,
     Service,
+    StatefulSet,
     get_class,
     new_class,
     object_from_name_type,
@@ -38,6 +41,7 @@ from kr8s.asyncio.objects import (
 )
 from kr8s.asyncio.portforward import PortForward
 from kr8s.objects import APIObject as SyncAPIObject
+from kr8s.objects import Deployment as SyncDeployment
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 from kr8s.objects import (
@@ -754,6 +758,260 @@ async def test_deployment_scale(example_deployment_spec):
     await deployment.scale(1)
     assert deployment.replicas == 1
     await deployment.delete()
+
+
+def _workload_spec(deployment_spec, kind):
+    spec = copy.deepcopy(deployment_spec)
+    spec["kind"] = kind
+    if kind == "DaemonSet":
+        del spec["spec"]["replicas"]
+    if kind == "StatefulSet":
+        spec["spec"]["serviceName"] = spec["metadata"]["name"]
+    return spec
+
+
+@pytest.mark.parametrize("cls", [Deployment, DaemonSet, StatefulSet])
+async def test_rollout_restart(example_deployment_spec, cls):
+    workload = await cls(_workload_spec(example_deployment_spec, cls.kind))
+    await workload.create()
+    await workload.wait_rolled_out(timeout=120)
+    assert await workload.rolled_out()
+    # A finished rollout returns at once.
+    await workload.wait_rolled_out(timeout=5)
+
+    async def pod_uids():
+        return {
+            p.metadata.uid
+            async for p in Pod.list(
+                namespace=workload.namespace,
+                label_selector=dict_to_selector(workload.spec.selector.matchLabels),
+            )
+        }
+
+    before = await pod_uids()
+    assert before
+    await workload.restart()
+    annotations = workload.spec.template.metadata.annotations
+    assert "kubectl.kubernetes.io/restartedAt" in annotations
+    await workload.wait_rolled_out(timeout=120)
+    after = await pod_uids()
+    assert after - before, "restart started no new Pod"
+    await workload.delete()
+
+
+def test_rollout_restart_sync(example_deployment_spec):
+    deployment = SyncDeployment(example_deployment_spec)
+    deployment.create()
+    deployment.wait_rolled_out(timeout=120)
+    assert deployment.rolled_out()
+    deployment.restart()
+    deployment.wait_rolled_out(timeout=120)
+    assert deployment.rolled_out()
+    deployment.delete()
+
+
+async def test_wait_rolled_out_times_out(example_deployment_spec):
+    spec = copy.deepcopy(example_deployment_spec)
+    spec["spec"]["template"]["spec"]["containers"][0]["image"] = "kr8s.invalid/none"
+    deployment = await Deployment(spec)
+    await deployment.create()
+    with pytest.raises(TimeoutError):
+        await deployment.wait_rolled_out(timeout=2)
+    await deployment.delete()
+
+
+async def test_wait_rolled_out_outlasts_an_ended_watch():
+    deployment = _workload(Deployment, {"replicas": 1}, {"observedGeneration": 1})
+
+    async def watch_ends_at_once():
+        return
+        yield  # pragma: no cover
+
+    with mock.patch.object(deployment, "async_watch", watch_ends_at_once):
+        with mock.patch.object(deployment, "async_refresh") as refresh:
+            with pytest.raises(TimeoutError):
+                await deployment.wait_rolled_out(timeout=2)
+    # Watches that end with no event wait between attempts, not spin.
+    assert 1 < refresh.await_count <= 3
+
+
+async def test_restart_refuses_a_paused_deployment(example_deployment_spec):
+    spec = copy.deepcopy(example_deployment_spec)
+    spec["spec"]["paused"] = True
+    deployment = await Deployment(spec)
+    await deployment.create()
+    try:
+        with pytest.raises(ValueError, match="paused"):
+            await deployment.restart()
+        assert "annotations" not in deployment.spec.template.metadata
+    finally:
+        await deployment.delete()
+
+
+def _workload(cls, spec=None, status=None, generation=2):
+    return cls(
+        {
+            "metadata": {"name": "x", "namespace": "default", "generation": generation},
+            "spec": spec or {},
+            "status": status or {},
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "spec, status, done",
+    [
+        ({"replicas": 2}, {"observedGeneration": 1}, False),
+        ({"replicas": 2}, {"observedGeneration": 2, "updatedReplicas": 1}, False),
+        # Old replicas still terminating.
+        (
+            {"replicas": 2},
+            {"observedGeneration": 2, "updatedReplicas": 2, "replicas": 3},
+            False,
+        ),
+        (
+            {"replicas": 2},
+            {
+                "observedGeneration": 2,
+                "updatedReplicas": 2,
+                "replicas": 2,
+                "availableReplicas": 1,
+            },
+            False,
+        ),
+        (
+            {"replicas": 2},
+            {
+                "observedGeneration": 2,
+                "updatedReplicas": 2,
+                "replicas": 2,
+                "availableReplicas": 2,
+            },
+            True,
+        ),
+    ],
+)
+def test_deployment_rollout_rules(spec, status, done):
+    assert _workload(Deployment, spec, status)._rollout_done() is done
+
+
+def test_deployment_rollout_deadline():
+    status = {
+        "observedGeneration": 2,
+        "conditions": [
+            {
+                "type": "Progressing",
+                "status": "False",
+                "reason": "ProgressDeadlineExceeded",
+            }
+        ],
+    }
+    with pytest.raises(kr8s.ProgressDeadlineExceededError, match="progress deadline"):
+        _workload(Deployment, {"replicas": 1}, status)._rollout_done()
+
+
+@pytest.mark.parametrize(
+    "status, done",
+    [
+        ({"observedGeneration": 1}, False),
+        (
+            {
+                "observedGeneration": 2,
+                "desiredNumberScheduled": 2,
+                "updatedNumberScheduled": 1,
+                "numberAvailable": 2,
+            },
+            False,
+        ),
+        (
+            {
+                "observedGeneration": 2,
+                "desiredNumberScheduled": 2,
+                "updatedNumberScheduled": 2,
+                "numberAvailable": 1,
+            },
+            False,
+        ),
+        (
+            {
+                "observedGeneration": 2,
+                "desiredNumberScheduled": 2,
+                "updatedNumberScheduled": 2,
+                "numberAvailable": 2,
+            },
+            True,
+        ),
+    ],
+)
+def test_daemonset_rollout_rules(status, done):
+    spec = {"updateStrategy": {"type": "RollingUpdate"}}
+    assert _workload(DaemonSet, spec, status)._rollout_done() is done
+
+
+@pytest.mark.parametrize(
+    "rolling_update, status, done",
+    [
+        (None, {"observedGeneration": 1, "readyReplicas": 2}, False),
+        (None, {"observedGeneration": 2, "readyReplicas": 1}, False),
+        # Without rollingUpdate, kubectl compares the revisions.
+        (
+            None,
+            {
+                "observedGeneration": 2,
+                "readyReplicas": 2,
+                "updateRevision": "b",
+                "currentRevision": "a",
+            },
+            False,
+        ),
+        (
+            None,
+            {
+                "observedGeneration": 2,
+                "readyReplicas": 2,
+                "updateRevision": "b",
+                "currentRevision": "b",
+            },
+            True,
+        ),
+        # With rollingUpdate but no partition, kubectl is done once all
+        # replicas are ready, whatever the revisions.
+        (
+            {},
+            {
+                "observedGeneration": 2,
+                "readyReplicas": 2,
+                "updateRevision": "b",
+                "currentRevision": "a",
+            },
+            True,
+        ),
+        # A partition updates only the replicas at or above it.
+        (
+            {"partition": 1},
+            {"observedGeneration": 2, "readyReplicas": 2, "updatedReplicas": 0},
+            False,
+        ),
+        (
+            {"partition": 1},
+            {"observedGeneration": 2, "readyReplicas": 2, "updatedReplicas": 1},
+            True,
+        ),
+    ],
+)
+def test_statefulset_rollout_rules(rolling_update, status, done):
+    strategy: dict = {"type": "RollingUpdate"}
+    if rolling_update is not None:
+        strategy["rollingUpdate"] = rolling_update
+    spec = {"replicas": 2, "updateStrategy": strategy}
+    assert _workload(StatefulSet, spec, status)._rollout_done() is done
+
+
+@pytest.mark.parametrize("cls", [DaemonSet, StatefulSet])
+def test_rollout_needs_rolling_update(cls):
+    workload = _workload(cls, {"updateStrategy": {"type": "OnDelete"}})
+    with pytest.raises(ValueError, match="RollingUpdate"):
+        workload._rollout_done()
 
 
 async def test_node():
