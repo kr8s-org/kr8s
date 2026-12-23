@@ -767,3 +767,52 @@ async def test_named_get_with_selector_uses_collection():
     assert captured["url"] == "daemonsets"
     assert captured["params"]["labelSelector"] == "app=my-ds"
     assert captured["params"]["fieldSelector"].startswith("metadata.name=my-ds")
+
+
+async def test_daemonset_get_name_uses_direct_endpoint():
+    """DaemonSet.get(name) must GET daemonsets/<name>, not list (#680).
+
+    Regression test for the review on #783: APIObject.async_get used to pass
+    field_selector={"metadata.name": name}, which forced the collection
+    (list) path even though api.async_get could do a direct GET.
+    """
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {"name": "my-ds", "namespace": "default"},
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resource = await DaemonSet.get("my-ds", namespace="default", api=api)
+    assert resource.name == "my-ds"
+    assert captured["method"] == "GET"
+    assert captured["url"] == "daemonsets/my-ds"
+    assert captured["namespace"] == "default"
+    assert not captured.get("params")
+    assert "fieldSelector" not in (captured.get("params") or {})
+
+
+async def test_daemonset_get_all_namespaces_uses_collection():
+    """DaemonSet.get(name, namespace=kr8s.ALL) stays on the collection.
+
+    A namespaced kind has no single URL across all namespaces, so this case
+    must keep listing with a metadata.name fieldSelector.
+    """
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSetList",
+        "metadata": {},
+        "items": [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "metadata": {"name": "my-ds", "namespace": "other"},
+            }
+        ],
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resource = await DaemonSet.get("my-ds", namespace=kr8s.ALL, api=api)
+    assert resource.name == "my-ds"
+    assert captured["url"] == "daemonsets"
+    assert captured["params"]["fieldSelector"].startswith("metadata.name=my-ds")

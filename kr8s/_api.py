@@ -568,9 +568,15 @@ class Api:
     ) -> AsyncGenerator[APIObject | dict]:
         # Named get with no selectors: direct GET endpoint/<name> so only
         # the RBAC verb "get" is required, not "list" (#680). Selector and
-        # as_object/Table requests keep the collection path below.
+        # as_object/Table requests keep the collection path below, as does
+        # namespace=ALL: a namespaced kind has no single URL across all
+        # namespaces, so that case must list with metadata.name=<name>.
         direct = (
-            bool(name) and not label_selector and not field_selector and not as_object
+            bool(name)
+            and not label_selector
+            and not field_selector
+            and not as_object
+            and namespace is not ALL
         )
         if direct:
             try:
