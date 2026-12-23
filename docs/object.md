@@ -126,7 +126,7 @@ pod.ready()
 
 # Exec a command in a Pod
 pod.exec(["uptime"])
-# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0)
+# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0, error=None)
 ```
 ````
 
@@ -142,7 +142,7 @@ await pod.ready()
 
 # Exec a command in a Pod
 await pod.exec(["uptime"])
-# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0)
+# CompletedExec(args=['uptime'], stdout=..., stderr=..., returncode=0, error=None)
 ```
 ````
 
