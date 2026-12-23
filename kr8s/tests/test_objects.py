@@ -7,6 +7,7 @@ import pathlib
 import platform
 import tempfile
 import time
+import uuid
 from contextlib import suppress
 from unittest import mock
 
@@ -20,6 +21,7 @@ from kr8s._api import Api
 from kr8s._async_utils import anext
 from kr8s._exceptions import NotFoundError
 from kr8s._exec import CompletedExec, ExecError
+from kr8s._objects import TAINT_ATTEMPTS
 from kr8s.asyncio.objects import (
     APIObject,
     ConfigMap,
@@ -38,6 +40,7 @@ from kr8s.asyncio.objects import (
 )
 from kr8s.asyncio.portforward import PortForward
 from kr8s.objects import APIObject as SyncAPIObject
+from kr8s.objects import Node as SyncNode
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 from kr8s.objects import (
@@ -777,7 +780,7 @@ async def test_node_taint():
 
     # Remove existing taints just in case they still exist
     for taint in node.taints:
-        await node.taint(key=taint["key"], value=taint["value"], effect="NoSchedule-")
+        await node.taint(key=taint["key"], effect="-")  # pragma: no cover
     assert not node.taints
 
     await node.taint(key="key1", value="value1", effect="NoSchedule")
@@ -790,6 +793,97 @@ async def test_node_taint():
 
     with pytest.raises(NotFoundError):
         await node.taint(key="key123", value="value1", effect="NoSchedule-")
+
+
+def _own_taints(node, key):
+    return sorted((t["effect"], t.get("value")) for t in node.taints if t["key"] == key)
+
+
+async def test_node_taint_like_kubectl():
+    node = await anext(Node.list())
+    key = f"kr8s.test/{uuid.uuid4().hex[:10]}"
+    try:
+        # A taint needs no value.
+        await node.taint(key, effect="NoSchedule")
+        await node.taint(key, "one", effect="PreferNoSchedule")
+        assert _own_taints(node, key) == [
+            ("NoSchedule", None),
+            ("PreferNoSchedule", "one"),
+        ]
+
+        # The same key and effect again replaces only with overwrite.
+        with pytest.raises(ValueError, match="overwrite"):
+            await node.taint(key, "two", effect="PreferNoSchedule")
+        await node.taint(key, "two", effect="PreferNoSchedule", overwrite=True)
+        assert _own_taints(node, key) == [
+            ("NoSchedule", None),
+            ("PreferNoSchedule", "two"),
+        ]
+
+        # "effect-" removes that effect only, "-" every effect of the key.
+        await node.taint(key, effect="NoSchedule-")
+        assert _own_taints(node, key) == [("PreferNoSchedule", "two")]
+        with pytest.raises(NotFoundError, match="effect: NoSchedule"):
+            await node.taint(key, effect="NoSchedule-")
+        await node.taint(key, effect="NoSchedule")
+        await node.taint(key, effect="-")
+        assert _own_taints(node, key) == []
+    finally:
+        with suppress(NotFoundError):
+            await node.taint(key, effect="-")
+
+
+def test_node_taint_sync():
+    node = next(SyncNode.list())
+    key = f"kr8s.test/{uuid.uuid4().hex[:10]}"
+    try:
+        node.taint(key, effect="PreferNoSchedule")
+        assert _own_taints(node, key) == [("PreferNoSchedule", None)]
+        node.taint(key, "v", effect="PreferNoSchedule", overwrite=True)
+        assert _own_taints(node, key) == [("PreferNoSchedule", "v")]
+        node.taint(key, effect="-")
+        assert _own_taints(node, key) == []
+    finally:
+        with suppress(NotFoundError):
+            node.taint(key, effect="-")
+
+
+async def test_node_taint_keeps_a_concurrent_taint():
+    node = await anext(Node.list())
+    other = await Node.get(node.name)
+    key = f"kr8s.test/{uuid.uuid4().hex[:10]}"
+    refresh = node.async_refresh
+    refreshes = 0
+
+    async def refresh_then_race():
+        # Another writer, such as the node lifecycle controller, adds a taint
+        # between our read of the taints and our write of them.
+        nonlocal refreshes
+        refreshes += 1
+        await refresh()
+        if refreshes == 1:
+            await other.taint(f"{key}-other", effect="PreferNoSchedule")
+
+    try:
+        with mock.patch.object(node, "async_refresh", refresh_then_race):
+            await node.taint(key, effect="PreferNoSchedule")
+        assert refreshes >= 2
+        assert _own_taints(node, key) == [("PreferNoSchedule", None)]
+        assert _own_taints(node, f"{key}-other") == [("PreferNoSchedule", None)]
+    finally:
+        for k in (key, f"{key}-other"):
+            with suppress(NotFoundError):
+                await node.taint(k, effect="-")
+
+
+async def test_node_taint_gives_up_after_repeated_conflicts():
+    node = await anext(Node.list())
+    response = httpx.Response(409, request=httpx.Request("PATCH", "http://x"))
+    conflict = kr8s.ServerError("Conflict", response=response)
+    with mock.patch.object(node, "async_patch", side_effect=conflict) as patch:
+        with pytest.raises(kr8s.ServerError):
+            await node.taint("kr8s.test/never", effect="PreferNoSchedule")
+    assert patch.call_count == TAINT_ATTEMPTS
 
 
 async def test_service_proxy():
