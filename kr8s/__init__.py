@@ -29,6 +29,7 @@ from ._exceptions import (
     ConnectionClosedError,
     ExecError,
     NotFoundError,
+    ProgressDeadlineExceededError,
     ServerError,
 )
 from ._objects import APIObject
@@ -279,6 +280,7 @@ __all__ = [
     "ConnectionClosedError",
     "ExecError",
     "NotFoundError",
+    "ProgressDeadlineExceededError",
     "ServerError",
     "KUBERNETES_MINIMUM_SUPPORTED_VERSION",
     "KUBERNETES_MAXIMUM_SUPPORTED_VERSION",

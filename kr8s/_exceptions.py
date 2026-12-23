@@ -22,6 +22,10 @@ class ExecError(Exception):
     """Internal error in the exec protocol."""
 
 
+class ProgressDeadlineExceededError(TimeoutError):
+    """A Deployment made no progress within its ``progressDeadlineSeconds``."""
+
+
 class ServerError(Exception):
     """Error from the Kubernetes API server.
 
