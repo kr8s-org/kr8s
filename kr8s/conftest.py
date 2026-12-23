@@ -167,7 +167,7 @@ def run_id():
 
 @pytest.fixture(autouse=True)
 def ns(k8s_cluster, run_id):
-    name = f"kr8s-pytest-{run_id}-{uuid.uuid4().hex[:4]}"
+    name = f"kr8s-pytest-{run_id}-{uuid.uuid4().hex[:10]}"
     k8s_cluster.kubectl("create", "namespace", name)
     yield name
     k8s_cluster.kubectl("delete", "namespace", name, "--wait=false")
