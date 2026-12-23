@@ -388,7 +388,10 @@ class APIObject:
 
         Args:
             propagation_policy: The deletion propagation policy.
-            grace_period: The grace period for deletion.
+            grace_period: The grace period for deletion, in seconds.
+                ``0`` removes the object at once, as ``force`` does.
+                ``kubectl delete --grace-period=0`` sends 1 instead,
+                unless ``--force`` is also given.
             force: Force deletion. (Setting to ``True`` is equivelaent to setting grace_period to 0)
         """
         return await self.async_delete(
@@ -409,7 +412,7 @@ class APIObject:
             data["propagationPolicy"] = propagation_policy
         if grace_period and force:
             raise ValueError("Cannot set both grace_period and force")
-        if grace_period:
+        if grace_period is not None:
             data["gracePeriodSeconds"] = grace_period
         elif force:
             data["gracePeriodSeconds"] = 0

@@ -152,6 +152,31 @@ def test_pod_force_delete_sync(example_pod_spec):
     assert not pod.exists()
 
 
+@pytest.mark.parametrize(
+    "force",
+    [
+        pytest.param(False, id="grace_period_only"),
+        # kubectl delete --grace-period=0 --force is allowed; keep it allowed.
+        pytest.param(True, id="with_force_guard"),
+    ],
+)
+async def test_pod_delete_grace_period_zero(example_pod_spec, force):
+    example_pod_spec["spec"]["terminationGracePeriodSeconds"] = 30
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    await pod.wait("condition=Ready")
+    # With a grace period of 0 the API server removes the Pod at once,
+    # without waiting for the kubelet to stop it.
+    await pod.delete(grace_period=0, force=force)
+    assert not await pod.exists()
+
+
+async def test_pod_delete_grace_period_and_force(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    with pytest.raises(ValueError, match="Cannot set both"):
+        await pod.delete(grace_period=5, force=True)
+
+
 async def test_pod_object_from_name_type(example_pod_spec):
     pod = await Pod(example_pod_spec)
     await pod.create()
