@@ -7,6 +7,7 @@ import pathlib
 import platform
 import tempfile
 import time
+import uuid
 from contextlib import suppress
 from unittest import mock
 
@@ -20,10 +21,12 @@ from kr8s._api import Api
 from kr8s._async_utils import anext
 from kr8s._exceptions import NotFoundError
 from kr8s._exec import CompletedExec, ExecError
+from kr8s._objects import _event_time
 from kr8s.asyncio.objects import (
     APIObject,
     ConfigMap,
     Deployment,
+    Event,
     Ingress,
     Node,
     PersistentVolume,
@@ -38,6 +41,7 @@ from kr8s.asyncio.objects import (
 )
 from kr8s.asyncio.portforward import PortForward
 from kr8s.objects import APIObject as SyncAPIObject
+from kr8s.objects import Event as SyncEvent
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 from kr8s.objects import (
@@ -163,6 +167,121 @@ async def test_pod_object_from_name_type(example_pod_spec):
     assert pod3.name == pod.name
     assert type(pod3) is type(pod)
     await pod.delete()
+
+
+async def test_pod_events(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    await pod.wait("condition=Ready")
+    other_spec = copy.deepcopy(example_pod_spec)
+    other_spec["metadata"]["name"] = pod.name + "-other"
+    other = await Pod(other_spec)
+    await other.create()
+    # The kubelet can record Started just after the Pod turns Ready.
+    with anyio.fail_after(30):
+        while "Started" not in [e.raw.reason for e in await pod.events()]:
+            await anyio.sleep(0.5)  # pragma: no cover
+    events = await pod.events()
+    assert all(isinstance(e, Event) for e in events)
+    assert {e.raw.involvedObject.uid for e in events} == {pod.metadata.uid}
+    assert "Scheduled" in [e.raw.reason for e in events]
+    times = [_event_time(e) for e in events]
+    assert times == sorted(times)
+    await other.delete()
+    await pod.delete()
+
+
+def test_pod_events_sync(example_pod_spec):
+    pod = SyncPod(example_pod_spec)
+    pod.create()
+    pod.wait("condition=PodScheduled")
+    deadline = time.monotonic() + 30
+    while "Scheduled" not in [e.raw.reason for e in pod.events()]:
+        assert time.monotonic() < deadline  # pragma: no cover
+        time.sleep(0.5)  # pragma: no cover
+    assert all(isinstance(e, SyncEvent) for e in pod.events())
+    pod.delete()
+
+
+async def _create_event(namespace, kind, name, uid):
+    event = await Event(
+        {
+            "metadata": {
+                "name": f"kr8s-test-{uuid.uuid4().hex[:10]}",
+                "namespace": namespace,
+            },
+            "involvedObject": {
+                "apiVersion": "v1",
+                "kind": kind,
+                "name": name,
+                "namespace": namespace,
+                "uid": uid,
+            },
+            "reason": "Kr8sTest",
+            "message": "from the kr8s tests",
+            "type": "Normal",
+            "firstTimestamp": "2026-01-01T00:00:00Z",
+            "lastTimestamp": "2026-01-01T00:00:00Z",
+        }
+    )
+    await event.create()
+    return event
+
+
+async def test_node_events():
+    node = await anext(Node.list())
+    # The Events of a cluster-scoped object are in the "default" namespace,
+    # where the kubelet writes them, not in a namespace of the object.
+    by_controller = await _create_event("default", "Node", node.name, node.metadata.uid)
+    # The kubelet uses the node's name as its uid.
+    by_kubelet = await _create_event("default", "Node", node.name, node.name)
+    # An earlier Node with the same name.
+    earlier = await _create_event("default", "Node", node.name, str(uuid.uuid4()))
+    try:
+        names = [e.name for e in await node.events()]
+        assert by_controller.name in names
+        assert by_kubelet.name in names
+        assert earlier.name not in names
+    finally:
+        for event in (by_controller, by_kubelet, earlier):
+            await event.delete()
+
+
+async def test_mirror_pod_events():
+    mirror = [
+        pod
+        async for pod in Pod.list(namespace="kube-system")
+        if "kubernetes.io/config.mirror" in pod.annotations
+    ][0]
+    mirror_uid = mirror.annotations["kubernetes.io/config.mirror"]
+    # The kubelet records the static Pod's Events with the static Pod's uid.
+    by_kubelet = await _create_event("kube-system", "Pod", mirror.name, mirror_uid)
+    try:
+        assert by_kubelet.name in [e.name for e in await mirror.events()]
+    finally:
+        await by_kubelet.delete()
+
+
+def test_event_time_order():
+    def event(**fields):
+        return Event(
+            {"metadata": {"creationTimestamp": "2026-01-01T00:00:09Z"}, **fields}
+        )
+
+    events = [
+        event(series={"lastObservedTime": "2026-01-01T00:00:05.000000Z"}),
+        event(lastTimestamp="2026-01-01T00:00:04Z"),
+        event(eventTime="2026-01-01T00:00:03.500000Z"),
+        event(firstTimestamp="2026-01-01T00:00:02Z"),
+        event(),
+    ]
+    assert sorted(events, key=_event_time) == [
+        events[3],
+        events[2],
+        events[1],
+        events[0],
+        events[4],
+    ]
 
 
 async def test_pod_wait_ready(example_pod_spec):

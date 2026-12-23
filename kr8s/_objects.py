@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import pathlib
 import re
@@ -573,6 +574,50 @@ class APIObject:
         async for event, obj in self.async_watch():
             yield event, obj
 
+    async def events(self) -> list[Event]:
+        """List the Events about this object, oldest first.
+
+        These are the Events that ``kubectl describe`` shows. They hold
+        reasons the object does not hold itself, such as why a Pod is
+        Pending.
+
+        Returns:
+            The Events whose ``involvedObject`` is this object.
+
+        Example:
+            >>> pod = await Pod.get("my-pod")
+            >>> for event in await pod.events():
+            ...     print(event.reason, event.message)
+        """
+        return await self.async_events()
+
+    async def async_events(self) -> list[Event]:
+        """List the Events about this object, oldest first."""
+        assert self.api
+        event_cls = get_class("Event", "v1", _asyncio=self._asyncio)
+        events: dict[str, APIObject] = {}
+        for uid in self._event_uids():
+            field_selector = {
+                "involvedObject.kind": self.kind,
+                "involvedObject.name": self.name,
+            }
+            # The uid tells this object from an earlier one with the same name.
+            if uid:
+                field_selector["involvedObject.uid"] = uid
+            # kubectl describe looks in every namespace for a cluster-scoped
+            # object: the Events of a Node, for example, are in "default".
+            async for event in self.api.async_get(
+                event_cls,
+                namespace=self.namespace if self.namespaced else kr8s.ALL,
+                field_selector=field_selector,
+            ):
+                events[event.metadata.uid] = event
+        return sorted(events.values(), key=_event_time)  # type: ignore[arg-type]
+
+    def _event_uids(self) -> list[str | None]:
+        """The uids that Events about this object carry in ``involvedObject``."""
+        return [self.metadata.get("uid")]
+
     async def _test_conditions(
         self, conditions: list, mode: Literal["any", "all"] = "any"
     ) -> bool:
@@ -990,6 +1035,9 @@ class APIObjectSyncMixin(APIObject):
     def watch(self) -> Generator[tuple[str, Self]]:  # type: ignore[override]
         yield from as_sync_generator(self.async_watch)()
 
+    def events(self) -> list[Event]:  # type: ignore[override]
+        return as_sync_func(self.async_events)()
+
     def wait(  # type: ignore[override]
         self,
         conditions: list[str] | str,
@@ -1072,6 +1120,20 @@ class Endpoints(APIObject):
     plural = "endpoints"
     singular = "endpoint"
     namespaced = True
+
+
+def _event_time(event: APIObject) -> datetime.datetime:
+    """When an Event last happened, as ``kubectl describe`` sorts them."""
+    raw = event.raw
+    stamp = (
+        (raw.get("series") or {}).get("lastObservedTime")
+        or raw.get("lastTimestamp")
+        or raw.get("eventTime")
+        or raw.get("firstTimestamp")
+        or raw["metadata"]["creationTimestamp"]
+    )
+    # fromisoformat() reads a trailing "Z" only from Python 3.11.
+    return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
 class Event(APIObject):
@@ -1163,6 +1225,11 @@ class Node(APIObject):
 
         await self.async_patch({"spec": {"taints": taints}})
 
+    def _event_uids(self) -> list[str | None]:
+        # The node controller records Node Events with the node's uid, and
+        # the kubelet with the node's name, as kubectl describe node knows.
+        return [self.metadata.get("uid"), self.name]
+
     @property
     def taints(self) -> Box:
         """Labels of the Kubernetes resource."""
@@ -1203,6 +1270,12 @@ class Pod(APIObject):
     plural = "pods"
     singular = "pod"
     namespaced = True
+
+    def _event_uids(self) -> list[str | None]:
+        # The kubelet records the Events of a static Pod with the uid of the
+        # static Pod, which the mirror Pod holds in this annotation.
+        mirror_uid = self.annotations.get("kubernetes.io/config.mirror")
+        return [mirror_uid] if mirror_uid else super()._event_uids()
 
     async def async_ready(self) -> bool:
         """Check if the pod is ready."""
