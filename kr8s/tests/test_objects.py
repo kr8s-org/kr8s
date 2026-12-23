@@ -614,6 +614,40 @@ async def test_patch_pod_json(example_pod_spec):
     await pod.delete()
 
 
+@pytest.mark.parametrize(
+    "type, names",
+    [
+        (None, ["pause"]),
+        ("merge", ["pause"]),
+        ("strategic", ["pause", "sidecar"]),
+    ],
+)
+async def test_patch_deployment_containers(example_deployment_spec, type, names):
+    spec = copy.deepcopy(example_deployment_spec)
+    spec["spec"]["replicas"] = 0
+    containers = spec["spec"]["template"]["spec"]["containers"]
+    containers.append({**containers[0], "name": "sidecar"})
+    deployment = await Deployment(spec)
+    await deployment.create()
+    # A merge patch replaces the list. A strategic merge patch merges its
+    # entries by name, so the sidecar stays.
+    await deployment.patch(
+        {"spec": {"template": {"spec": {"containers": [containers[0]]}}}},
+        type=type,
+    )
+    assert [c.name for c in deployment.spec.template.spec.containers] == names
+    await deployment.delete()
+
+
+async def test_patch_unknown_type(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    with pytest.raises(ValueError, match="Unknown patch type 'yaml'"):
+        await pod.patch(
+            {"metadata": {"labels": {"patched": "true"}}},
+            type="yaml",  # type: ignore[arg-type]
+        )
+
+
 async def test_all_v1_objects_represented():
     api = await kr8s.asyncio.api()
     k8s_objects = await api.api_resources()
