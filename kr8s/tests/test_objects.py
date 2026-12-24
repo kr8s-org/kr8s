@@ -208,6 +208,72 @@ async def test_pod_wait_multiple_conditions(example_pod_spec):
     await pod.delete()
 
 
+async def test_wait_delete_replaced_before_wait(ns):
+    spec = {"metadata": {"name": "wait-delete-replaced", "namespace": ns}}
+    old = await ConfigMap(spec)
+    await old.create()
+    await old.delete()
+    await old.wait("delete")
+    new = await ConfigMap(spec)
+    await new.create()
+    try:
+        with anyio.fail_after(10):
+            await old.wait("delete")
+    finally:
+        await new.delete()
+
+
+async def test_wait_delete_replaced_during_wait(ns):
+    spec = {
+        "metadata": {
+            "name": "wait-delete-replaced",
+            "namespace": ns,
+            "finalizers": ["kr8s.test/hold"],
+        }
+    }
+    old = await ConfigMap(spec)
+    await old.create()
+    await old.delete()
+    new = await ConfigMap({"metadata": {"name": old.name, "namespace": ns}})
+    watching = anyio.Event()
+    watch = old.async_watch
+
+    # Create the replacement before wait() sees the DELETED event, so that a
+    # GET by name finds the new object.
+    async def watch_and_replace():
+        watching.set()
+        async for event, obj in watch():
+            if event == "DELETED":
+                await new.create()
+                yield event, obj
+                pytest.fail("wait() did not stop at the DELETED event")
+            yield event, obj
+
+    try:
+        with mock.patch.object(old, "async_watch", watch_and_replace):
+            with anyio.fail_after(10):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(old.wait, "delete")
+                    await watching.wait()
+                    await old.patch({"metadata": {"finalizers": None}})
+    finally:
+        with suppress(NotFoundError):
+            await old.patch({"metadata": {"finalizers": None}})
+        with suppress(NotFoundError):
+            await new.delete()
+
+
+async def test_wait_delete_ignores_object_without_uid(ns):
+    cm = await ConfigMap({"metadata": {"name": "wait-delete-no-uid", "namespace": ns}})
+    await cm.create()
+    try:
+        uid = cm.metadata.uid
+        del cm.raw["metadata"]["uid"]
+        assert not await cm._test_conditions(["delete"], event="MODIFIED", uid=uid)
+    finally:
+        await cm.delete()
+
+
 def test_pod_wait_ready_sync(example_pod_spec):
     pod = SyncPod(example_pod_spec)
     pod.create()
