@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import itertools
 import json
 import logging
 import ssl
@@ -134,6 +135,7 @@ class Api:
     # https://github.com/kubernetes/cli-runtime/blob/v0.37.3/pkg/genericclioptions/config_flags.go#L318-L320
     _api_resources_cache: TTLCache = TTLCache(16, 60 * 60 * 6)
     _api_resources_cache_lock = threading.Lock()
+    _api_resources_generation = itertools.count()
 
     def __init__(self, **kwargs) -> None:
         if not kwargs.pop("bypass_factory", False):
@@ -446,10 +448,17 @@ class Api:
         self, kind, skip_cache: bool = False
     ) -> tuple[str, str, bool]:
         """Lookup a Kubernetes resource kind."""
+        return await self._async_lookup_kind(
+            kind, skip_cache, self._next_api_resources_generation()
+        )
+
+    async def _async_lookup_kind(
+        self, kind, skip_cache: bool, generation: int
+    ) -> tuple[str, str, bool]:
         from ._objects import parse_kind
 
         if skip_cache:
-            resources = await self.async_api_resources_uncached()
+            _, resources = await self._async_api_resources_since(generation)
         else:
             resources = await self.async_api_resources()
         kind, group, version = parse_kind(kind)
@@ -474,8 +483,11 @@ class Api:
                     resource["namespaced"],
                 )
 
+        # Retry once; it fetches only if no fetch started after this lookup began,
+        # like client-go's Fresh() check
+        # https://github.com/kubernetes/client-go/blob/v0.37.3/restmapper/discovery.go#L300-L311
         if not skip_cache:
-            return await self.async_lookup_kind(kind, skip_cache=True)
+            return await self._async_lookup_kind(kind, True, generation)
 
         raise ValueError(f"Kind {kind} not found.")
 
@@ -754,6 +766,19 @@ class Api:
         return await self.async_api_resources()
 
     async def async_api_resources(self) -> list[dict]:
+        return (await self._async_api_resources_since(None))[1]
+
+    def _next_api_resources_generation(self) -> int:
+        with self._api_resources_cache_lock:
+            return next(self._api_resources_generation)
+
+    async def _async_api_resources_since(
+        self, generation: int | None
+    ) -> tuple[int, list[dict]]:
+        """Get the API resources and the generation of their fetch.
+
+        Fetch them again unless a fetch started after ``generation``.
+        """
         # One lock per instance, so concurrent callers share one discovery, as client-go does
         # https://github.com/kubernetes/client-go/blob/v0.37.3/discovery/cached/memory/memcache.go#L112-L122
         # Not one per server: an anyio lock cannot be shared across event loops, so two
@@ -762,13 +787,16 @@ class Api:
         server = self.auth.server
         async with self._api_resources_lock:
             with self._api_resources_cache_lock:
-                resources = self._api_resources_cache.get(server) if server else None
-            if resources is None:
-                resources = await self.async_api_resources_uncached()
+                cached = self._api_resources_cache.get(server) if server else None
+            if cached is None or (generation is not None and cached[0] <= generation):
+                fetched = self._next_api_resources_generation()
+                cached = (fetched, await self.async_api_resources_uncached())
                 if server:
                     with self._api_resources_cache_lock:
-                        self._api_resources_cache[server] = resources
-            return resources
+                        current = self._api_resources_cache.get(server)
+                        if current is None or current[0] < fetched:
+                            self._api_resources_cache[server] = cached
+            return cached
 
     async def async_api_resources_uncached(self) -> list[dict]:
         """Get the Kubernetes API resources."""
