@@ -337,7 +337,18 @@ class APIObject:
         )
 
     async def exists(self, ensure=False) -> bool:
-        """Check if this object exists in Kubernetes."""
+        """Check if this object exists in Kubernetes.
+
+        Args:
+            ensure: Raise an error if the object does not exist.
+
+        Returns:
+            True if the object exists, False if it does not.
+
+        Raises:
+            NotFoundError: If ``ensure`` is True and the object does not exist.
+            ServerError: If the API server returns any error other than 404.
+        """
         return await self.async_exists(ensure=ensure)
 
     async def async_exists(self, ensure=False) -> bool:
@@ -349,13 +360,13 @@ class APIObject:
                 version=self.version,
                 url=f"{self.endpoint}/{self.name}",
                 namespace=self.namespace,
-                raise_for_status=False,
-            ) as resp:
-                status = resp.status_code
+            ):
+                return True
+        except ServerError as e:
+            if not (e.response and e.response.status_code == 404):
+                raise e
         except ValueError:
-            status = 400
-        if status == 200:
-            return True
+            pass
         if ensure:
             raise NotFoundError(
                 f"Object {self.name} does not exist in {self.namespace}"
@@ -574,13 +585,19 @@ class APIObject:
             yield event, obj
 
     async def _test_conditions(
-        self, conditions: list, mode: Literal["any", "all"] = "any"
+        self,
+        conditions: list,
+        mode: Literal["any", "all"] = "any",
+        event: str | None = None,
+        uid: str | None = None,
     ) -> bool:
         """Test if conditions are met.
 
         Args:
             conditions: A list of conditions to test.
             mode: Match any condition with "any" or all conditions with "all". Defaults to "any".
+            event: The type of the watch event that triggered this test, if any.
+            uid: The UID of the object being waited for, if known.
 
         Returns:
             bool: True if any condition is met, False otherwise.
@@ -602,7 +619,19 @@ class APIObject:
                 )
                 results.append(status_conditions.get(field, None) == value)
             elif condition == "delete":
-                results.append(not await self.async_exists())
+                # An object with the same name and another UID replaces the one
+                # we wait for, so it counts as deleted, as kubectl delete --wait
+                # does. An object without a UID is no replacement.
+                current_uid = self.metadata.get("uid")
+                results.append(
+                    event == "DELETED"
+                    or (
+                        uid is not None
+                        and current_uid is not None
+                        and current_uid != uid
+                    )
+                    or not await self.async_exists()
+                )
             elif condition.startswith("jsonpath"):
                 matches = re.search(JSONPATH_CONDITION_EXPRESSION, condition)
                 if not matches:
@@ -673,16 +702,20 @@ class APIObject:
         if isinstance(conditions, str):
             conditions = [conditions]
 
+        uid = self.metadata.get("uid")
         with anyio.fail_after(timeout):
             try:
                 await self.async_refresh()
             except NotFoundError:
                 if set(conditions) == {"delete"}:
                     return
-            if await self._test_conditions(conditions, mode=mode):
+            uid = uid or self.metadata.get("uid")
+            if await self._test_conditions(conditions, mode=mode, uid=uid):
                 return
-            async for _ in self.async_watch():
-                if await self._test_conditions(conditions, mode=mode):
+            async for event, _ in self.async_watch():
+                if await self._test_conditions(
+                    conditions, mode=mode, event=event, uid=uid
+                ):
                     return
 
     async def annotate(self, annotations: dict | None = None, **kwargs) -> None:

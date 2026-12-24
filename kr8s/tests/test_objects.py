@@ -208,6 +208,70 @@ async def test_pod_wait_multiple_conditions(example_pod_spec):
     await pod.delete()
 
 
+async def test_wait_delete_replaced_before_wait(ns):
+    spec = {"metadata": {"name": "wait-delete-replaced", "namespace": ns}}
+    old = await ConfigMap(spec)
+    await old.create()
+    await old.delete()
+    await old.wait("delete")
+    new = await ConfigMap(spec)
+    await new.create()
+    try:
+        with anyio.fail_after(10):
+            await old.wait("delete")
+    finally:
+        await new.delete()
+
+
+async def test_wait_delete_replaced_during_wait(ns):
+    spec = {
+        "metadata": {
+            "name": "wait-delete-replaced",
+            "namespace": ns,
+            "finalizers": ["kr8s.test/hold"],
+        }
+    }
+    old = await ConfigMap(spec)
+    await old.create()
+    await old.delete()
+    new = await ConfigMap({"metadata": {"name": old.name, "namespace": ns}})
+    watching = anyio.Event()
+    watch = old.async_watch
+
+    # Create the replacement before wait() sees the DELETED event, so that a
+    # GET by name finds the new object.
+    async def watch_and_replace():
+        watching.set()
+        async for event, obj in watch():
+            if event == "DELETED":
+                await new.create()
+            yield event, obj
+
+    try:
+        with mock.patch.object(old, "async_watch", watch_and_replace):
+            with anyio.fail_after(10):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(old.wait, "delete")
+                    await watching.wait()
+                    await old.patch({"metadata": {"finalizers": None}})
+    finally:
+        with suppress(NotFoundError):
+            await old.patch({"metadata": {"finalizers": None}})
+        with suppress(NotFoundError):
+            await new.delete()
+
+
+async def test_wait_delete_ignores_object_without_uid(ns):
+    cm = await ConfigMap({"metadata": {"name": "wait-delete-no-uid", "namespace": ns}})
+    await cm.create()
+    try:
+        uid = cm.metadata.uid
+        del cm.raw["metadata"]["uid"]
+        assert not await cm._test_conditions(["delete"], event="MODIFIED", uid=uid)
+    finally:
+        await cm.delete()
+
+
 def test_pod_wait_ready_sync(example_pod_spec):
     pod = SyncPod(example_pod_spec)
     pod.create()
@@ -309,6 +373,52 @@ async def test_nonexistant():
     assert not await pod.exists()
     with pytest.raises(kr8s.NotFoundError):
         await pod.exists(ensure=True)
+
+
+async def test_exists_unresolved_generate_name():
+    pod = await Pod.gen(generate_name="nonexistant-", image="nginx:latest")
+    assert not await pod.exists()
+
+
+async def test_exists_forbidden(k8s_cluster, ns):
+    k8s_cluster.kubectl("create", "serviceaccount", "no-rbac", "-n", ns)
+    token = k8s_cluster.kubectl("create", "token", "no-rbac", "-n", ns).strip()
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {"token": token}
+    api = await kr8s.asyncio.api(kubeconfig=kubeconfig)
+    secret = await Secret({"metadata": {"name": "absent", "namespace": ns}}, api=api)
+    with pytest.raises(kr8s.ServerError) as excinfo:
+        await secret.exists()
+    assert excinfo.value.response.status_code == 403
+    with pytest.raises(kr8s.ServerError) as excinfo:
+        await secret.exists(ensure=True)
+    assert excinfo.value.response.status_code == 403
+
+
+async def test_exists_unauthorized_reauthenticates(k8s_cluster):
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {"token": "invalid-token-12345"}
+    with mock.patch.object(Api, "_check_version", new_callable=mock.AsyncMock):
+        api = await kr8s.asyncio.api(kubeconfig=kubeconfig)
+    pod = await Pod({"metadata": {"name": "absent", "namespace": "default"}}, api=api)
+    with (
+        mock.patch.object(api.auth, "reauthenticate") as reauthenticate,
+        pytest.raises(kr8s.ServerError) as excinfo,
+    ):
+        await pod.exists()
+    assert excinfo.value.response.status_code == 401
+    assert reauthenticate.await_count == 3
+
+
+async def test_exists_server_unavailable():
+    pod = await Pod({"metadata": {"name": "absent", "namespace": "default"}})
+    response = httpx.Response(503, request=httpx.Request("GET", "https://kr8s.test"))
+    with (
+        mock.patch.object(httpx.AsyncClient, "request", return_value=response),
+        pytest.raises(kr8s.ServerError) as excinfo,
+    ):
+        await pod.exists()
+    assert excinfo.value.response.status_code == 503
 
 
 async def test_pod_kind_api_raw():
