@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
+import json
 import queue
 import sys
 import threading
 import warnings
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -19,7 +20,7 @@ from kr8s._constants import (
     KUBERNETES_MAXIMUM_SUPPORTED_VERSION,
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
-from kr8s._exceptions import APITimeoutError, ExecError
+from kr8s._exceptions import APITimeoutError, ExecError, ServerError
 from kr8s.asyncio.objects import Pod, Service, Table
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
@@ -252,6 +253,101 @@ async def test_watch_pods(example_pod_spec, ns) -> None:
                     await anyio.sleep(0.1)
             elif event == "DELETED":
                 break
+
+
+@contextmanager
+def _fake_watch_streams(api, streams):
+    """Mock call_api to serve one list of Pod watch events per request."""
+    requests: list[dict] = []
+
+    @asynccontextmanager
+    async def call_api(**kwargs):
+        requests.append(dict(kwargs.get("params") or {}))
+        if len(requests) > len(streams):
+            raise AssertionError(f"Unexpected watch request {requests[-1]}")
+        lines = [json.dumps(event) for event in streams[len(requests) - 1]]
+
+        async def aiter_lines():
+            for line in lines:
+                yield line
+
+        response = AsyncMock()
+        response.aiter_lines = aiter_lines
+        yield response
+
+    lookup_kind = AsyncMock(return_value=("pod/v1", "pods", True))
+    with patch.object(api, "async_lookup_kind", lookup_kind):
+        with patch.object(api, "call_api", call_api):
+            yield requests
+
+
+def _pod_event(resource_version):
+    return {
+        "type": "ADDED",
+        "object": {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "foo", "resourceVersion": resource_version},
+        },
+    }
+
+
+def _error_event(code, reason, message):
+    return {
+        "type": "ERROR",
+        "object": {
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": message,
+            "reason": reason,
+            "code": code,
+        },
+    }
+
+
+async def test_watch_restarts_without_resource_version_after_gone() -> None:
+    api = await kr8s.asyncio.api()
+    streams = [
+        [_error_event(410, "Expired", "too old resource version: 1 (5)")],
+        [_pod_event("7")],
+    ]
+    with _fake_watch_streams(api, streams) as requests:
+        events = [(e, o) async for e, o in api.async_watch("pods", since="1")]
+    assert [r.get("resourceVersion") for r in requests] == ["1", None]
+    assert [(e, o.metadata.resourceVersion) for e, o in events] == [("ADDED", "7")]
+
+
+async def test_watch_restarts_without_seen_resource_version_after_gone() -> None:
+    api = await kr8s.asyncio.api()
+    streams = [
+        [_pod_event("5"), _error_event(410, "Expired", "too old resource version")],
+        [_pod_event("7")],
+    ]
+    with _fake_watch_streams(api, streams) as requests:
+        events = [(e, o) async for e, o in api.async_watch("pods")]
+    assert [r.get("resourceVersion") for r in requests] == [None, None]
+    assert [o.metadata.resourceVersion for _, o in events] == ["5", "7"]
+
+
+async def test_watch_gone_without_resource_version_raises() -> None:
+    api = await kr8s.asyncio.api()
+    streams = [[_error_event(410, "Expired", "gone")]]
+    with _fake_watch_streams(api, streams) as requests:
+        with pytest.raises(ServerError, match="gone"):
+            [e async for e in api.async_watch("pods")]
+    assert len(requests) == 1
+
+
+async def test_watch_error_event_raises_server_error() -> None:
+    api = await kr8s.asyncio.api()
+    streams = [[_pod_event("5"), _error_event(500, "InternalError", "etcd is unhappy")]]
+    with _fake_watch_streams(api, streams) as requests:
+        with pytest.raises(ServerError, match="etcd is unhappy") as exc_info:
+            [e async for e in api.async_watch("pods")]
+    assert exc_info.value.status["code"] == 500
+    assert len(requests) == 1
 
 
 async def test_get_deployments() -> None:

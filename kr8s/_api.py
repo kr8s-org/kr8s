@@ -634,7 +634,22 @@ class Api:
         field_selector: str | dict | None = None,
         since: str | None = None,
     ) -> AsyncGenerator[tuple[str, APIObject]]:
-        """Watch a Kubernetes resource."""
+        """Watch a Kubernetes resource.
+
+        After a 410 Gone the watch restarts from the current state, so existing
+        objects arrive again as ``ADDED`` events and deletions during the gap are
+        not reported. Any other ``ERROR`` event raises :class:`ServerError`.
+
+        Args:
+            kind: The kind of resource to watch.
+            namespace: The namespace to watch the resource in.
+            label_selector: The label selector to filter the resources by.
+            field_selector: The field selector to filter the resources by.
+            since: The resourceVersion to start the watch from.
+
+        Returns:
+            Tuples of the event type and the object.
+        """
         async for t, object in self.async_watch(
             kind,
             namespace=namespace,
@@ -671,15 +686,21 @@ class Api:
                 )
                 async for line in response.aiter_lines():
                     event = json.loads(line)
-                    if (
-                        event["object"]["kind"] == "Status"
-                        and event["object"].get("code") == 410
-                    ):
-                        restart_watch = True
-                        logger.debug(
-                            f"Got 410 Gone: Restarting watch of {kind} at resourceVersion {since}"
+                    if event["type"] == "ERROR":
+                        status = event["object"]
+                        # A watch without a resourceVersion starts at the current
+                        # state, so only a 410 for an explicit one can recover.
+                        if status.get("code") == 410 and since:
+                            restart_watch = True
+                            logger.debug(
+                                f"Got 410 Gone at resourceVersion {since}: "
+                                f"restarting watch of {kind} from the current state"
+                            )
+                            since = None
+                            break
+                        raise ServerError(
+                            status.get("message", "Watch failed"), status=status
                         )
-                        break
                     obj = obj_cls(event["object"], api=self)
                     since = obj.metadata.resourceVersion
                     yield event["type"], obj
