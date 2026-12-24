@@ -391,9 +391,19 @@ class Api:
             resources = await self.async_api_resources()
         kind, group, version = parse_kind(kind)
         if group:
-            version = f"{group}/{version}"
+            # Like kubectl's RESTMapper, try an exact group before a group prefix.
+            resources = sorted(
+                resources, key=lambda r: r["version"].rpartition("/")[0] != group
+            )
         for resource in resources:
-            if (not version or version in resource["version"]) and (
+            resource_group, _, resource_version = resource["version"].rpartition("/")
+            if version:
+                api_matches = resource_version == version and (
+                    not group or resource_group == group
+                )
+            else:
+                api_matches = resource_group.startswith(group)
+            if api_matches and (
                 kind == resource["name"]
                 or kind == resource["kind"]
                 or kind == resource["singularName"]
