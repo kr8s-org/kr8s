@@ -80,6 +80,30 @@ async def test_kubeconfigset_named_entry_order(section, value_key):
     assert getattr(config, section) == [shared, first_only, last_only]
 
 
+async def test_kubeconfigset_named_entry_path(tmp_path):
+    first = tmp_path / "first"
+    later = tmp_path / "later"
+    first.write_text(
+        yaml.safe_dump(config_with_entries("users", [{"name": "shared", "user": {}}]))
+    )
+    later.write_text(
+        yaml.safe_dump(
+            {
+                **config_with_entries("users", [{"name": "shared", "user": {}}]),
+                "clusters": [{"name": "later-only", "cluster": {}}],
+            }
+        )
+    )
+    inline = config_with_entries("clusters", [{"name": "inline", "cluster": {}}])
+
+    config = await KubeConfigSet(str(first), str(later), inline)
+
+    assert config.get_user_path("shared") == first
+    assert config.get_cluster_path("later-only") == later
+    assert config.get_cluster_path("inline") is None
+    assert config.get_cluster_path("missing") is None
+
+
 @pytest.mark.parametrize(
     "section,value_key",
     [("clusters", "cluster"), ("users", "user"), ("contexts", "context")],

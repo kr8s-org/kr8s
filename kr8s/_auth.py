@@ -18,6 +18,17 @@ from ._types import PathType
 logger = logging.getLogger(__name__)
 
 
+def _resolve_kubeconfig_path(path: str, origin: Optional[PathType]) -> str:
+    """Resolve a relative path against the directory of the kubeconfig that set it.
+
+    This matches ``ResolveLocalPaths`` in client-go. A path from a dict config
+    has no origin and is returned as given.
+    """
+    if not path or origin is None or os.path.isabs(path):
+        return path
+    return os.path.join(os.path.dirname(os.path.abspath(origin)), path)
+
+
 class KubeAuth:
     """Load kubernetes auth from kubeconfig, service account, or url."""
 
@@ -166,6 +177,8 @@ class KubeAuth:
         self._cluster = self.kubeconfig.get_cluster(self._context["cluster"])
         self._user = self.kubeconfig.get_user(self._context["user"])
         self.server = self._cluster["server"]
+        cluster_path = self.kubeconfig.get_cluster_path(self._context["cluster"])
+        user_path = self.kubeconfig.get_user_path(self._context["user"])
 
         if (
             "insecure-skip-tls-verify" in self._cluster
@@ -185,6 +198,10 @@ class KubeAuth:
                     "client.authentication.k8s.io/v1alpha1 is not supported for exec auth"
                 )
             command = self._user["exec"]["command"]
+            # Like client-go, resolve only a command with a path separator,
+            # so a bare command name is still looked up on PATH.
+            if os.sep in command:
+                command = _resolve_kubeconfig_path(command, user_path)
             args = self._user["exec"].get("args") or []
             env = os.environ.copy()
             env.update(
@@ -200,14 +217,9 @@ class KubeAuth:
                 raise KeyError(f"Did not find credentials in {command} output.")
 
         if "client-key" in self._user:
-            client_key_path = anyio.Path(self._user["client-key"])
-            if await client_key_path.exists():
-                self.client_key_file = self._user["client-key"]
-            else:
-                self.client_key_file = (
-                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
-                    / client_key_path
-                )
+            self.client_key_file = _resolve_kubeconfig_path(
+                self._user["client-key"], user_path
+            )
         if "client-key-data" in self._user:
             async with NamedTemporaryFile(delete=False) as key_file:
                 if "-----" in self._user["client-key-data"]:
@@ -217,14 +229,9 @@ class KubeAuth:
                 await key_file.write_bytes(key_data)
                 self.client_key_file = str(key_file)
         if "client-certificate" in self._user:
-            client_cert_path = anyio.Path(self._user["client-certificate"])
-            if await client_cert_path.exists():
-                self.client_cert_file = self._user["client-certificate"]
-            else:
-                self.client_cert_file = (
-                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
-                    / client_cert_path
-                )
+            self.client_cert_file = _resolve_kubeconfig_path(
+                self._user["client-certificate"], user_path
+            )
         if "client-certificate-data" in self._user:
             async with NamedTemporaryFile(delete=False) as cert_file:
                 if "-----" in self._user["client-certificate-data"]:
@@ -234,14 +241,9 @@ class KubeAuth:
                 await cert_file.write_bytes(cert_data)
                 self.client_cert_file = str(cert_file)
         if "certificate-authority" in self._cluster:
-            server_ca_path = anyio.Path(self._cluster["certificate-authority"])
-            if await server_ca_path.exists():
-                self.server_ca_file = self._cluster["certificate-authority"]
-            else:
-                self.server_ca_file = (
-                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
-                    / server_ca_path
-                )
+            self.server_ca_file = _resolve_kubeconfig_path(
+                self._cluster["certificate-authority"], cluster_path
+            )
         if "certificate-authority-data" in self._cluster:
             async with NamedTemporaryFile(delete=False) as ca_file:
                 if "-----" in self._cluster["certificate-authority-data"]:

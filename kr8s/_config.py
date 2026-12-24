@@ -190,6 +190,34 @@ class KubeConfigSet(KubeConfigMixin):
                 entries.setdefault(entry["name"], entry[value_key])
         return dict_list_pack(entries, "name", value_key)
 
+    def _get_named_entry_path(self, section: str, name: str) -> Optional[PathType]:
+        """Return the path of the first config that defines a named entry."""
+        for config in self._configs:
+            if name in [entry["name"] for entry in getattr(config, section) or []]:
+                # A KubeConfig built from a dict has no path attribute.
+                return getattr(config, "path", None)
+        return None
+
+    def get_cluster_path(self, cluster_name: str) -> Optional[PathType]:
+        """Return the path of the config that defines a cluster.
+
+        Args:
+            cluster_name (str): The name of the cluster.
+
+        Returns ``None`` if the cluster comes from a dict config.
+        """
+        return self._get_named_entry_path("clusters", cluster_name)
+
+    def get_user_path(self, user_name: str) -> Optional[PathType]:
+        """Return the path of the config that defines a user.
+
+        Args:
+            user_name (str): The name of the user.
+
+        Returns ``None`` if the user comes from a dict config.
+        """
+        return self._get_named_entry_path("users", user_name)
+
     @property
     def clusters(self) -> list[dict]:
         return self._merge_named_entries("clusters", "cluster")
