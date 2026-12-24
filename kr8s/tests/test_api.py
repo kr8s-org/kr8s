@@ -64,6 +64,13 @@ async def create_delete_crd(spec):
         await example.create()
     while not await example.exists():
         await anyio.sleep(0.1)
+    # Discovery lists the new resource only once the CRD is Established.
+    while not any(
+        c["type"] == "Established" and c["status"] == "True"
+        for c in (example.raw.get("status") or {}).get("conditions") or []
+    ):
+        await anyio.sleep(0.1)
+        await example.refresh()
 
     # Check that the CRD gets returned
     assert example in [
