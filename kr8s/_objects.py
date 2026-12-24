@@ -2351,6 +2351,9 @@ async def objects_from_files(
 ) -> list[APIObject]:
     """Create APIObjects from Kubernetes resource files.
 
+    In a directory, only files that end in ``.json``, ``.yaml`` or ``.yml``
+    are read, in name order, as ``kubectl apply -f`` does.
+
     Args:
         path: A path to a Kubernetes resource file or directory of resource files.
         api: An optional API instance to use.
@@ -2365,8 +2368,12 @@ async def objects_from_files(
     """
     path = pathlib.Path(path)
     if path.is_dir():
-        pattern = "**/*.yaml" if recursive else "*.yaml"
-        files = [f for f in path.glob(pattern) if f.is_file()]
+        pattern = "**/*" if recursive else "*"
+        files = sorted(
+            f
+            for f in path.glob(pattern)
+            if f.is_file() and f.suffix in (".json", ".yaml", ".yml")
+        )
     else:
         files = [path]
     if not api:

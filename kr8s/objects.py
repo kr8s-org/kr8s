@@ -490,6 +490,9 @@ def objects_from_files(
 ) -> list[APIObject]:
     """Create APIObjects from Kubernetes resource files.
 
+    In a directory, only files that end in ``.json``, ``.yaml`` or ``.yml``
+    are read, in name order, as ``kubectl apply -f`` does.
+
     Args:
         path: A path to a Kubernetes resource file or directory of resource files.
         api: An optional API instance to use.

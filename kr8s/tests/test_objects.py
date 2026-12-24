@@ -3,6 +3,7 @@
 import copy
 import datetime
 import inspect
+import json
 import pathlib
 import platform
 import tempfile
@@ -981,6 +982,36 @@ async def test_objects_from_files():
     simple_dir = CURRENT_DIR / "resources" / "simple"
     objects = await objects_from_files(simple_dir)
     assert len(objects) > 1
+
+
+async def test_objects_from_files_extensions(tmp_path):
+    def cm(name):
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}
+
+    # Files are written out of name order, so the order read back is tested.
+    (tmp_path / "e").mkdir()
+    (tmp_path / "e" / "f.yaml").write_text(yaml.dump(cm("f")))
+    (tmp_path / "b.yml").write_text(yaml.dump(cm("b")))
+    (tmp_path / "c.json").write_text(json.dumps(cm("c"), indent=4))
+    (tmp_path / "a.yaml").write_text(yaml.dump(cm("a")))
+    (tmp_path / "d.txt").write_text(yaml.dump(cm("d")))
+
+    objects = await objects_from_files(tmp_path)
+    assert [o.name for o in objects] == ["a", "b", "c"]
+    assert all(isinstance(o, ConfigMap) for o in objects)
+
+    # kubectl walks each directory in name order, depth first. A sort on
+    # whole path strings puts a-b/ before a/, and a.yaml between them.
+    (tmp_path / "a-b").mkdir()
+    (tmp_path / "a-b" / "g.yaml").write_text(yaml.dump(cm("g")))
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "h.yaml").write_text(yaml.dump(cm("h")))
+    objects = await objects_from_files(tmp_path, recursive=True)
+    assert [o.name for o in objects] == ["h", "g", "a", "b", "c", "f"]
+
+    # A file named explicitly is read whatever its extension.
+    [obj] = await objects_from_files(tmp_path / "d.txt")
+    assert obj.name == "d"
 
 
 async def test_objects_from_files_nested():
