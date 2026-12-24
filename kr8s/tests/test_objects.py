@@ -1423,9 +1423,9 @@ async def test_setting_attributes():
         po.replicas = 2
 
 
-async def test_generate_name():
+async def test_generate_name(ns):
     po = await kr8s.asyncio.objects.Pod.gen(
-        generate_name="nginx-", image="nginx:latest"
+        generate_name="nginx-", image="nginx:latest", namespace=ns
     )
 
     assert "generateName" in po.metadata
