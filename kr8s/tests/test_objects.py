@@ -859,11 +859,14 @@ async def test_deployment_scale_forbidden(
 
 
 async def test_custom_resource_scale_subresource(ns):
+    # A CRD is cluster-wide: name its group after the test namespace, so that a
+    # CRD a killed run left behind cannot collide with this one.
+    group = f"{ns}.kr8s.org"
     crd = await CustomResourceDefinition(
         {
-            "metadata": {"name": "widgets.scaletest.kr8s.org"},
+            "metadata": {"name": f"widgets.{group}"},
             "spec": {
-                "group": "scaletest.kr8s.org",
+                "group": group,
                 "scope": "Namespaced",
                 "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
                 "versions": [
@@ -897,12 +900,6 @@ async def test_custom_resource_scale_subresource(ns):
             },
         }
     )
-    # The suite keeps its cluster, so a killed run can leave this CRD behind.
-    if await crd.exists():
-        await crd.delete()
-        with anyio.fail_after(30):
-            while await crd.exists():
-                await anyio.sleep(0.1)
     await crd.create()
     try:
         with anyio.fail_after(30):
@@ -917,7 +914,7 @@ async def test_custom_resource_scale_subresource(ns):
         # its replica count. The scale subresource knows the real path.
         Widget = new_class(
             kind="Widget",
-            version="scaletest.kr8s.org/v1",
+            version=f"{group}/v1",
             namespaced=True,
             scalable=True,
         )
