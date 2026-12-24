@@ -1014,6 +1014,72 @@ async def test_objects_from_files_extensions(tmp_path):
     assert obj.name == "d"
 
 
+async def test_objects_from_files_list(tmp_path):
+    def cm(name):
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}
+
+    manifest = tmp_path / "lists.yaml"
+    manifest.write_text(
+        yaml.safe_dump_all(
+            [
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [
+                        cm("a"),
+                        {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "b"}},
+                    ],
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMapList",
+                    # Items of a typed list have no kind or apiVersion.
+                    "items": [{"metadata": {"name": "c"}}],
+                },
+                {"apiVersion": "v1", "kind": "List", "items": []},
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [
+                        {
+                            "apiVersion": "v1",
+                            "kind": "ConfigMapList",
+                            "items": [{"metadata": {"name": "d"}}],
+                        }
+                    ],
+                },
+                # As in kubectl, the items of an inner list come last.
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [
+                        {"apiVersion": "v1", "kind": "List", "items": [cm("f")]},
+                        cm("g"),
+                    ],
+                },
+                cm("e"),
+            ]
+        )
+    )
+    objects = await objects_from_files(manifest)
+    assert [o.kind for o in objects] == ["ConfigMap", "Pod"] + ["ConfigMap"] * 5
+    assert [o.name for o in objects] == ["a", "b", "c", "d", "g", "f", "e"]
+    assert isinstance(objects[0], ConfigMap)
+    assert isinstance(objects[1], Pod)
+    assert isinstance(objects[2], ConfigMap)
+    assert isinstance(objects[3], ConfigMap)
+    assert objects[2].version == "v1"
+
+    # A List says nothing about the kind of its items.
+    manifest.write_text(
+        yaml.safe_dump(
+            {"apiVersion": "v1", "kind": "List", "items": [{"metadata": {"name": "e"}}]}
+        )
+    )
+    with pytest.raises(KeyError, match="kind"):
+        await objects_from_files(manifest)
+
+
 async def test_objects_from_files_nested():
     simple_dir = CURRENT_DIR / "resources" / "simple"
 

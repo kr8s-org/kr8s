@@ -13,6 +13,7 @@ from typing import (
     Any,
     BinaryIO,
     Literal,
+    TextIO,
     cast,
 )
 
@@ -2343,6 +2344,45 @@ async def object_from_name_type(
     return await cls.get(name, namespace=namespace, api=api)
 
 
+def _flatten(doc: Any) -> Generator[Any]:
+    """Expand a list document into its items, at every depth.
+
+    A list is a document of a kind that ends in ``List`` with an ``items`` array,
+    such as the output of ``kubectl get -o yaml``. As in ``kubectl``, an item of
+    a typed list such as ``ConfigMapList`` that has no ``kind`` and no
+    ``apiVersion`` takes them from the list, and the items of a list inside a
+    list come after the other items of the outer list.
+    """
+    queue = [doc]
+    i = 0
+    while i < len(queue):
+        current = queue[i]
+        i += 1
+        if not (
+            isinstance(current, dict)
+            and isinstance(current.get("items"), list)
+            and str(current.get("kind", "")).endswith("List")
+        ):
+            yield current
+            continue
+        kind = current["kind"][: -len("List")]
+        for item in current["items"]:
+            if (
+                kind
+                and isinstance(item, dict)
+                and not item.get("kind")
+                and not item.get("apiVersion")
+            ):
+                item = {**item, "apiVersion": current.get("apiVersion"), "kind": kind}
+            queue.append(item)
+
+
+def _load_all(stream: TextIO) -> Generator[Any]:
+    """Load the documents in a YAML stream, with each list expanded into its items."""
+    for doc in yaml.safe_load_all(stream):
+        yield from _flatten(doc)
+
+
 async def objects_from_files(
     path: str | pathlib.Path,
     api: Api | None = None,
@@ -2352,7 +2392,8 @@ async def objects_from_files(
     """Create APIObjects from Kubernetes resource files.
 
     In a directory, only files that end in ``.json``, ``.yaml`` or ``.yml``
-    are read, in name order, as ``kubectl apply -f`` does.
+    are read, in name order, as ``kubectl apply -f`` does. A list document,
+    such as the output of ``kubectl get -o yaml``, gives one object per item.
 
     Args:
         path: A path to a Kubernetes resource file or directory of resource files.
@@ -2381,7 +2422,7 @@ async def objects_from_files(
     objects = []
     for file in files:
         with open(file) as f:
-            for doc in yaml.safe_load_all(f):
+            for doc in _load_all(f):
                 if doc is not None:
                     obj = object_from_spec(
                         doc, api=api, allow_unknown_type=True, _asyncio=_asyncio
