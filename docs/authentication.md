@@ -163,6 +163,8 @@ client = await kr8s.asyncio.api(context="foo-context")
 
 When running inside a Pod with a service account, credentials will be mounted into `/var/run/secrets/kubernetes.io/serviceaccount` so `kr8s` will also check there. However you can specify an alternate path if you know that service account style credentials are stored elsewhere.
 
+With service account credentials the default namespace comes from the `POD_NAMESPACE` environment variable if it is set, otherwise from the `namespace` file in the service account directory, otherwise `default`. An explicit `namespace` argument overrides all of these.
+
 `````{tab-set}
 
 ````{tab-item} Sync

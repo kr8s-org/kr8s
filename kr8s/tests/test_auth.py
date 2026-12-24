@@ -371,6 +371,70 @@ async def test_service_account_dns_fallback_only_port_set(serviceaccount):
     assert auth.server == f"https://kubernetes.default.svc:{port}"
 
 
+@pytest.fixture
+def offline_serviceaccount(tmp_path):
+    (tmp_path / "token").write_text("abc123")
+    with unset_env("POD_NAMESPACE"):
+        yield tmp_path
+
+
+async def test_service_account_namespace_strips_whitespace(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text("foo\n")
+    auth = KubeAuth(
+        serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+    )
+    await auth._load_service_account()
+    assert auth.namespace == "foo"
+
+
+async def test_service_account_namespace_blank_file(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text(" \n")
+    auth = KubeAuth(
+        serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+    )
+    await auth._load_service_account()
+    assert auth.namespace == "default"
+
+
+async def test_service_account_namespace_missing_file(offline_serviceaccount):
+    auth = KubeAuth(
+        serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+    )
+    await auth._load_service_account()
+    assert auth.namespace == "default"
+
+
+async def test_service_account_pod_namespace_env(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text("foo")
+    with set_env(POD_NAMESPACE="bar"):
+        auth = KubeAuth(
+            serviceaccount=str(offline_serviceaccount), kubeconfig="/no/file/here"
+        )
+        await auth._load_service_account()
+    assert auth.namespace == "bar"
+
+
+async def test_service_account_explicit_namespace_wins(offline_serviceaccount):
+    (offline_serviceaccount / "namespace").write_text("foo")
+    with set_env(POD_NAMESPACE="bar"):
+        auth = KubeAuth(
+            serviceaccount=str(offline_serviceaccount),
+            kubeconfig="/no/file/here",
+            namespace="baz",
+        )
+        await auth._load_service_account()
+    assert auth.namespace == "baz"
+
+
+async def test_service_account_pod_namespace_env_api(serviceaccount):
+    with set_env(POD_NAMESPACE="kube-system"):
+        api = await kr8s.asyncio.api(
+            serviceaccount=serviceaccount, kubeconfig="/no/file/here"
+        )
+    assert api.namespace == "kube-system"
+    assert await anext(api.get("pods"))
+
+
 async def test_service_account_with_kubeconfig_namespace(serviceaccount):
     kubeconfig = await KubeConfig(
         {

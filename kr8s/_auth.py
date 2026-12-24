@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import base64
+import contextlib
 import ipaddress
 import json
 import logging
@@ -289,10 +290,17 @@ class KubeAuth:
         self.server_ca_file = os.path.join(self._serviceaccount, "ca.crt")
         # Skip the namespace getter to check if the value is still the default
         if self._namespace is None:
-            async with await anyio.open_file(
-                os.path.join(self._serviceaccount, "namespace")
-            ) as f:
-                self.namespace = await f.read()
+            # Follow client-go: POD_NAMESPACE wins, then the file, then "default"
+            if pod_namespace := os.environ.get("POD_NAMESPACE"):
+                self.namespace = pod_namespace
+            else:
+                with contextlib.suppress(OSError):
+                    async with await anyio.open_file(
+                        os.path.join(self._serviceaccount, "namespace")
+                    ) as f:
+                        namespace = (await f.read()).strip()
+                    if namespace:
+                        self.namespace = namespace
 
     @staticmethod
     def _format_server_address(host, port):
