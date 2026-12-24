@@ -756,6 +756,40 @@ async def test_deployment_scale(example_deployment_spec):
     await deployment.delete()
 
 
+@pytest.mark.parametrize("match_labels", [False, True])
+async def test_deployment_pods_match_expressions(
+    example_deployment_spec, example_pod_spec, match_labels
+):
+    app = example_deployment_spec["metadata"]["name"]
+    selector = {"matchExpressions": [{"key": "tier", "operator": "Exists"}]}
+    if match_labels:
+        selector["matchLabels"] = {"app": app}
+    else:
+        selector["matchExpressions"].append(
+            {"key": "app", "operator": "In", "values": [app]}
+        )
+    example_deployment_spec["spec"]["selector"] = selector
+    example_deployment_spec["spec"]["template"]["metadata"]["labels"] = {
+        "app": app,
+        "tier": "web",
+    }
+    example_pod_spec["metadata"]["labels"]["app"] = app
+    decoy = await Pod(example_pod_spec)
+    await decoy.create()
+    deployment = await Deployment(example_deployment_spec)
+    await deployment.create()
+    try:
+        while not await deployment.ready():
+            await anyio.sleep(0.1)
+        pods = await deployment.pods()
+        assert len(pods) == 1
+        assert pods[0].labels["tier"] == "web"
+        assert decoy.name not in [pod.name for pod in pods]
+    finally:
+        await deployment.delete()
+        await decoy.delete()
+
+
 async def test_node():
     api = await kr8s.asyncio.api()
     nodes = [node async for node in api.get("nodes")]

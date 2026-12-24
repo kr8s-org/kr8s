@@ -9,6 +9,7 @@ from kr8s._data_utils import (
     dict_to_selector,
     dot_to_nested_dict,
     escape_rfc6901,
+    label_selector_to_selector,
     list_dict_unpack,
     sort_versions,
     xdict,
@@ -58,6 +59,35 @@ def test_dot_to_nested_dict():
 def test_dict_to_selector():
     assert dict_to_selector({"foo": "bar"}) == "foo=bar"
     assert dict_to_selector({"foo": "bar", "baz": "qux"}) == "foo=bar,baz=qux"
+
+
+def test_label_selector_to_selector():
+    assert label_selector_to_selector({"matchLabels": {"foo": "bar"}}) == "foo=bar"
+    assert (
+        label_selector_to_selector(
+            {
+                "matchLabels": {"app": "web"},
+                "matchExpressions": [
+                    {"key": "tier", "operator": "In", "values": ["b", "a"]},
+                    {"key": "env", "operator": "NotIn", "values": ["dev"]},
+                    {"key": "team", "operator": "Exists"},
+                    {"key": "legacy", "operator": "DoesNotExist"},
+                ],
+            }
+        )
+        == "app=web,tier in (a,b),env notin (dev),team,!legacy"
+    )
+    assert (
+        label_selector_to_selector(
+            {"matchExpressions": [{"key": "app", "operator": "In", "values": ["x"]}]}
+        )
+        == "app in (x)"
+    )
+    assert label_selector_to_selector({}) == ""
+    with pytest.raises(ValueError, match="not a valid label selector operator"):
+        label_selector_to_selector(
+            {"matchExpressions": [{"key": "app", "operator": "Gt", "values": ["1"]}]}
+        )
 
 
 def test_xdict():
