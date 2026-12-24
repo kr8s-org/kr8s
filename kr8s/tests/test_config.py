@@ -181,3 +181,39 @@ async def test_unset(temp_kubeconfig, cls):
     await config.unset(pointer="/contexts/0/context/foo")
     with pytest.raises(JSONPointerKeyError):
         config.get(pointer="/contexts/0/context/foo")
+
+
+@pytest.mark.parametrize("first", ["creds", "unset", "empty"])
+async def test_kubeconfigset_current_context_first_set_wins(split_kubeconfig, first):
+    files = split_kubeconfig
+    config = await KubeConfigSet(files[first], files["main"], files["later"])
+    assert config.current_context == "main"
+    assert config.current_namespace == "a"
+    assert config.path == files["main"]
+
+
+async def test_kubeconfigset_current_context_unset_everywhere(split_kubeconfig):
+    config = await KubeConfigSet(split_kubeconfig["creds"], split_kubeconfig["empty"])
+    with pytest.raises(KeyError):
+        config.current_context
+    assert config.current_namespace == "default"
+
+
+@pytest.mark.parametrize("first", ["creds", "empty"])
+async def test_kubeconfigset_use_context_writes_first_file(split_kubeconfig, first):
+    files = split_kubeconfig
+    config = await KubeConfigSet(files[first], files["main"])
+    await config.use_context("other")
+    assert config.current_context == "other"
+    assert yaml.safe_load(files[first].read_text())["current-context"] == "other"
+    assert yaml.safe_load(files["main"].read_text())["current-context"] == "main"
+
+
+@pytest.mark.parametrize("first", ["creds", "empty"])
+async def test_kubeconfigset_use_namespace_later_file(split_kubeconfig, first):
+    files = split_kubeconfig
+    config = await KubeConfigSet(files[first], files["main"])
+    await config.use_namespace("changed")
+    assert config.current_namespace == "changed"
+    main = yaml.safe_load(files["main"].read_text())
+    assert main["contexts"][0]["context"]["namespace"] == "changed"

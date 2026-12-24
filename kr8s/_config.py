@@ -100,10 +100,10 @@ class KubeConfigSet(KubeConfigMixin):
 
     @property
     def current_context(self) -> str:
-        """Return the current context from the first kubeconfig.
-
-        Context configuration from multiples files are ignored.
-        """
+        """Return the current context from the first kubeconfig that sets one."""
+        for config in self._configs:
+            if config.raw.get("current-context"):
+                return config.current_context
         return self._configs[0].current_context
 
     @property
@@ -117,7 +117,7 @@ class KubeConfigSet(KubeConfigMixin):
 
     async def use_namespace(self, namespace: str) -> None:
         for config in self._configs:
-            for context in config._raw["contexts"]:
+            for context in config.contexts:
                 if context["name"] == self.current_context:
                     context["context"]["namespace"] = namespace
             await config.save()
@@ -250,7 +250,7 @@ class KubeConfig(KubeConfigMixin):
         async def f():
             if not self._raw:
                 async with await anyio.open_file(self.path) as fh:
-                    self._raw = yaml.safe_load(await fh.read())
+                    self._raw = yaml.safe_load(await fh.read()) or {}
             return self
 
         return f().__await__()

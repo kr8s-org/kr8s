@@ -226,6 +226,53 @@ def serviceaccount(k8s_cluster, k8s_token, ns):
         yield str(tempdir)
 
 
+@pytest.fixture
+def split_kubeconfig(tmp_path):
+    """Kubeconfig files that set current-context in different ways."""
+    files = {
+        "creds": {"users": [{"name": "spare", "user": {"token": "spare"}}]},
+        "unset": {
+            "current-context": "",
+            "contexts": [
+                {
+                    "name": "unset",
+                    "context": {"cluster": "other", "user": "main", "namespace": "c"},
+                }
+            ],
+        },
+        "empty": None,
+        "main": {
+            "current-context": "main",
+            "clusters": [
+                {"name": "main", "cluster": {"server": "https://main.invalid"}},
+                {"name": "other", "cluster": {"server": "https://other.invalid"}},
+            ],
+            "users": [{"name": "main", "user": {"token": "main"}}],
+            "contexts": [
+                {
+                    "name": "main",
+                    "context": {"cluster": "main", "user": "main", "namespace": "a"},
+                },
+                {
+                    "name": "other",
+                    "context": {"cluster": "other", "user": "main", "namespace": "b"},
+                },
+            ],
+        },
+        "later": {
+            "current-context": "other",
+            "clusters": [],
+            "users": [],
+            "contexts": [],
+        },
+    }
+    paths = {}
+    for name, data in files.items():
+        paths[name] = tmp_path / f"{name}.yaml"
+        paths[name].write_text("" if data is None else yaml.safe_dump(data))
+    return paths
+
+
 @pytest.fixture(autouse=True)
 def ensure_new_api_between_tests():
     yield

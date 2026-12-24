@@ -269,6 +269,25 @@ async def test_no_current_context_and_no_explicit_context(
         await kr8s.asyncio.api(kubeconfig=kubeconfig_path)
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="Multiple kubeconfig paths are not supported on Windows"
+)
+@pytest.mark.parametrize("first", ["creds", "unset", "empty"])
+@pytest.mark.parametrize(
+    "context,server,namespace",
+    [(None, "https://main.invalid", "a"), ("other", "https://other.invalid", "b")],
+)
+async def test_kubeconfig_current_context_from_later_file(
+    split_kubeconfig, first, context, server, namespace
+):
+    kubeconfig = f"{split_kubeconfig[first]}:{split_kubeconfig['main']}"
+    auth = await KubeAuth(kubeconfig=kubeconfig, context=context)
+    assert auth.active_context == (context or "main")
+    assert auth.server == server
+    assert auth.namespace == namespace
+    assert auth.token == "main"
+
+
 async def test_default_service_account(k8s_cluster):
     api = await kr8s.asyncio.api(kubeconfig=k8s_cluster.kubeconfig_path)
     assert (
