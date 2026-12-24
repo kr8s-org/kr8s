@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
+import copy
 import importlib
 import queue
 import sys
 import threading
+import uuid
 import warnings
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
@@ -20,7 +22,8 @@ from kr8s._constants import (
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
 from kr8s._exceptions import APITimeoutError, ExecError
-from kr8s.asyncio.objects import Pod, Service, Table
+from kr8s._objects import APIObject
+from kr8s.asyncio.objects import Namespace, Pod, Service, Table
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 
@@ -570,6 +573,72 @@ def test_create_sync(example_pod_spec, example_service_spec):
     kr8s.create(resources)
     assert pod.exists(), "Pod should exist after creation"
     assert service.exists(), "Service should exist after creation"
+    pod.delete()
+    service.delete()
+
+
+@pytest.mark.parametrize("given_api", [False, True])
+@pytest.mark.parametrize("ordered", [False, True])
+async def test_create_ordered_sends_one_at_a_time(
+    example_pod_spec, example_service_spec, given_api, ordered
+):
+    resources = [await Pod(example_pod_spec), await Service(example_service_spec)]
+    started = []
+    in_flight = []
+
+    async def fake_create(self, **kwargs):
+        started.append(self.kind)
+        in_flight.append(self)
+        await anyio.lowlevel.checkpoint()
+        assert len(in_flight) == (1 if ordered else len(resources))
+        await anyio.lowlevel.checkpoint()
+        in_flight.remove(self)
+
+    api = await kr8s.asyncio.api() if given_api else None
+    with patch.object(APIObject, "async_create", fake_create):
+        await kr8s.asyncio.create(resources, api=api, ordered=ordered)
+    assert started == ["Pod", "Service"]
+
+
+async def test_create_ordered_namespace_first(example_pod_spec):
+    name = "kr8s-ordered-" + uuid.uuid4().hex[:10]
+    namespace = await Namespace(
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}}
+    )
+    spec = copy.deepcopy(example_pod_spec)
+    spec["metadata"]["namespace"] = name
+    pod = await Pod(spec)
+    try:
+        api = await kr8s.asyncio.api()
+        await api.create([namespace, pod], ordered=True)
+        assert await pod.exists()
+    finally:
+        await namespace.delete()
+
+
+async def test_create_ordered_stops_at_first_error(example_pod_spec):
+    bad_spec = copy.deepcopy(example_pod_spec)
+    bad_spec["metadata"]["name"] = "Not_A_Valid_Name"
+    bad = await Pod(bad_spec)
+    good = await Pod(example_pod_spec)
+    with pytest.raises(kr8s.ServerError) as exc_info:
+        await kr8s.asyncio.create([bad, good], ordered=True)
+    assert exc_info.value.response.status_code == 422
+    assert not await good.exists()
+
+
+def test_create_ordered_sync(example_pod_spec, example_service_spec):
+    bad_spec = copy.deepcopy(example_pod_spec)
+    bad_spec["metadata"]["name"] = "Not_A_Valid_Name"
+    with pytest.raises(kr8s.ServerError):
+        kr8s.create([SyncPod(bad_spec), SyncPod(example_pod_spec)], ordered=True)
+    assert not SyncPod(example_pod_spec).exists()
+
+    pod = SyncPod(example_pod_spec)
+    service = SyncService(example_service_spec)
+    kr8s.api().create([pod, service], ordered=True)
+    assert pod.exists()
+    assert service.exists()
     pod.delete()
     service.delete()
 

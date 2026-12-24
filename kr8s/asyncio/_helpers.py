@@ -116,15 +116,21 @@ async def whoami(api=None, _asyncio=True):
     return await api.async_whoami()
 
 
-async def create(resources: list[APIObject], api=None, _asyncio=True):
+async def create(
+    resources: list[APIObject], api=None, _asyncio=True, *, ordered: bool = False
+):
     """Create resources in the Kubernetes cluster."""
     if api is None:
         # Each resource keeps the api it is bound to.
+        if ordered:
+            for resource in resources:
+                await resource.async_create()
+            return None
         async with anyio.create_task_group() as tg:
             for resource in resources:
                 tg.start_soon(resource.async_create)
         return None
-    return await api.async_create(resources)
+    return await api.async_create(resources, ordered=ordered)
 
 
 create.__doc__ = Api.create.__doc__

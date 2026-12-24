@@ -130,9 +130,11 @@ class Api(_AsyncApi):
     def api_versions(self) -> Generator[str]:  # type: ignore[override]
         yield from _as_sync_generator(self.async_api_versions)()
 
-    def create(self, resources: list[objects.APIObject]):  # type: ignore[override]
+    def create(  # type: ignore[override]
+        self, resources: list[objects.APIObject], *, ordered: bool = False
+    ):
         return _as_sync_func(self.async_create)(
-            cast(list[asyncio.objects.APIObject], resources)
+            cast(list[asyncio.objects.APIObject], resources), ordered=ordered
         )
 
 
@@ -249,10 +251,14 @@ def whoami():
     return _as_sync_func(_whoami)(_asyncio=False)
 
 
-def create(resources: list[type[APIObject]], api=None):
-    """Creates resources in the Kubernetes cluster."""
+def create(resources: list[type[APIObject]], api=None, *, ordered: bool = False):
+    """Creates resources in the Kubernetes cluster.
+
+    Pass ``ordered=True`` to create one resource at a time, in list order,
+    stopping at the first error.
+    """
     return _as_sync_func(partial(_create, _asyncio=False))(
-        cast(list[asyncio.objects.APIObject], resources), api=api
+        cast(list[asyncio.objects.APIObject], resources), api=api, ordered=ordered
     )
 
 

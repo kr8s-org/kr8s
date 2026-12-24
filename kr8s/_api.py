@@ -751,14 +751,32 @@ class Api:
             for version in group["versions"]:
                 yield version["groupVersion"]
 
-    async def async_create(self, resources: list[APIObject]):
+    async def async_create(self, resources: list[APIObject], *, ordered: bool = False):
+        if ordered:
+            for resource in resources:
+                resource.api = self
+                await resource.async_create()
+            return
         async with anyio.create_task_group() as tg:
             for resource in resources:
                 resource.api = self
                 tg.start_soon(resource.async_create)
 
-    async def create(self, resources: list[APIObject]):
-        return await self.async_create(resources)
+    async def create(self, resources: list[APIObject], *, ordered: bool = False):
+        """Create resources in the Kubernetes cluster.
+
+        Args:
+            resources: The resources to create.
+            ordered: Create one resource at a time, in list order, and stop at
+                the first error. Use this when a resource needs one before it
+                in the list, such as a Pod and its Namespace. By default all
+                resources are created at the same time.
+
+        Raises:
+            ServerError: With ``ordered=True``, the error of the first
+                resource that fails. The resources after it are not created.
+        """
+        return await self.async_create(resources, ordered=ordered)
 
     @property
     def __version__(self) -> str:
