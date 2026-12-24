@@ -432,14 +432,24 @@ class APIObject:
                 url=f"{self.endpoint}/{self.name}",
                 namespace=self.namespace,
                 content=json.dumps(data),
-            ):
-                pass
+            ) as resp:
+                deleted = resp.json()
         except ServerError as e:
             if e.response and e.response.status_code == 404:
                 raise NotFoundError(
                     f"Object {self.name} does not exist in {self.namespace}"
                 ) from e
             raise e
+        # Keep the UID of the object that the API server deleted, as kubectl
+        # delete does, so that wait("delete") does not wait for an object that
+        # replaces it under the same name. The response is the object, or a
+        # Status with the UID in its details.
+        if deleted.get("kind") == "Status":
+            uid = (deleted.get("details") or {}).get("uid")
+        else:
+            uid = deleted.get("metadata", {}).get("uid")
+        if uid:
+            self.raw["metadata"]["uid"] = uid
 
     async def refresh(self) -> None:
         """Refresh this object from Kubernetes."""

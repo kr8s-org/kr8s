@@ -272,6 +272,54 @@ async def test_wait_delete_ignores_object_without_uid(ns):
         await cm.delete()
 
 
+async def test_wait_delete_by_name_replaced_before_wait(ns):
+    spec = {"metadata": {"name": "wait-delete-by-name", "namespace": ns}}
+    created = await ConfigMap(spec)
+    await created.create()
+    old = await ConfigMap(spec)
+    await old.delete()
+    assert old.metadata.uid == created.metadata.uid
+    new = await ConfigMap(spec)
+    await new.create()
+    try:
+        with anyio.fail_after(10):
+            await old.wait("delete")
+    finally:
+        await new.delete()
+
+
+async def test_delete_keeps_uid_from_deleted_object(ns):
+    spec = {
+        "metadata": {
+            "name": "delete-keeps-uid",
+            "namespace": ns,
+            "finalizers": ["kr8s.test/hold"],
+        }
+    }
+    created = await ConfigMap(spec)
+    await created.create()
+    old = await ConfigMap({"metadata": {"name": created.name, "namespace": ns}})
+    try:
+        await old.delete()
+        assert old.metadata.uid == created.metadata.uid
+    finally:
+        await created.patch({"metadata": {"finalizers": None}})
+
+
+async def test_delete_without_uid_in_response():
+    # kubectl delete skips a response that names no UID; kube-apiserver always
+    # sends one, so only a mock reaches this case.
+    pod = await Pod({"metadata": {"name": "absent", "namespace": "default"}})
+    response = httpx.Response(
+        200,
+        json={"kind": "Status", "status": "Success"},
+        request=httpx.Request("DELETE", "https://kr8s.test"),
+    )
+    with mock.patch.object(httpx.AsyncClient, "request", return_value=response):
+        await pod.delete()
+    assert "uid" not in pod.metadata
+
+
 def test_pod_wait_ready_sync(example_pod_spec):
     pod = SyncPod(example_pod_spec)
     pod.create()
