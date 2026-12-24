@@ -4,7 +4,7 @@ dynamic = ["version"]
 description = ""
 authors = [{ name = "Jacob Tomlinson", email = "jacob@tomlinson.email" }]
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12",
     "rich>=13.3.2",
