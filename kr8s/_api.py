@@ -34,7 +34,6 @@ from ._constants import (
 )
 from ._data_utils import dict_to_selector, sort_versions
 from ._exceptions import APITimeoutError, ServerError
-from ._vendored.asyncache import cached  # type: ignore
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -131,6 +130,10 @@ class Api:
 
     _asyncio = True
     _instances: dict[str, weakref.WeakValueDictionary] = {}
+    # API resources per API server, cached for 6 hours because kubectl does
+    # https://github.com/kubernetes/cli-runtime/blob/v0.37.3/pkg/genericclioptions/config_flags.go#L318-L320
+    _api_resources_cache: TTLCache = TTLCache(16, 60 * 60 * 6)
+    _api_resources_cache_lock = threading.Lock()
 
     def __init__(self, **kwargs) -> None:
         if not kwargs.pop("bypass_factory", False):
@@ -144,6 +147,7 @@ class Api:
         self._serviceaccount = kwargs.get("serviceaccount")
         self._session: httpx.AsyncClient | None = None
         self._timeout = None
+        self._api_resources_lock = anyio.Lock()
         self.auth = KubeAuth(
             url=self._url,
             kubeconfig=self._kubeconfig,
@@ -749,11 +753,22 @@ class Api:
         """Get the Kubernetes API resources."""
         return await self.async_api_resources()
 
-    # Cache for 6 hours because kubectl does
-    # https://github.com/kubernetes/cli-runtime/blob/980bedf450ab21617b33d68331786942227fe93a/pkg/genericclioptions/config_flags.go#L297
-    @cached(TTLCache(1, 60 * 60 * 6))
     async def async_api_resources(self) -> list[dict]:
-        return await self.async_api_resources_uncached()
+        # One lock per instance, so concurrent callers share one discovery, as client-go does
+        # https://github.com/kubernetes/client-go/blob/v0.37.3/discovery/cached/memory/memcache.go#L112-L122
+        # Not one per server: an anyio lock cannot be shared across event loops, so two
+        # cold Api objects on one server, such as a sync and an async one, can both fetch.
+        # Read the server once: reauthenticate() empties it while it runs.
+        server = self.auth.server
+        async with self._api_resources_lock:
+            with self._api_resources_cache_lock:
+                resources = self._api_resources_cache.get(server) if server else None
+            if resources is None:
+                resources = await self.async_api_resources_uncached()
+                if server:
+                    with self._api_resources_cache_lock:
+                        self._api_resources_cache[server] = resources
+            return resources
 
     async def async_api_resources_uncached(self) -> list[dict]:
         """Get the Kubernetes API resources."""

@@ -6,7 +6,7 @@ import queue
 import sys
 import threading
 import warnings
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -412,6 +412,78 @@ async def test_api_resources_cache(caplog: pytest.LogCaptureFixture) -> None:
     assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
     await api.api_resources()
     assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
+
+
+@contextmanager
+def discovery_requests():
+    send = httpx.AsyncClient.send
+    paths = []
+
+    async def counting_send(self, request, **kwargs):
+        if request.url.path in ("/api", "/apis"):
+            paths.append(request.url.path)
+        return await send(self, request, **kwargs)
+
+    with patch.object(httpx.AsyncClient, "send", counting_send):
+        yield paths
+
+
+async def test_api_resources_concurrent_lookups() -> None:
+    api = await kr8s.asyncio.api()
+    with discovery_requests() as paths:
+        async with anyio.create_task_group() as tg:
+            for _ in range(5):
+                tg.start_soon(api.lookup_kind, "pods")
+    assert paths == ["/api", "/apis"]
+
+
+async def test_api_resources_cache_per_server() -> None:
+    api = await kr8s.asyncio.api()
+    other = await kr8s.asyncio.api(namespace="kube-system")
+    assert api is not other
+    with discovery_requests() as paths:
+        for _ in range(2):
+            await api.api_resources()
+            await other.api_resources()
+    assert paths == ["/api", "/apis"]
+
+    # The cache key is the server, so this stands for a second cluster.
+    other.auth.server += "/"
+    with discovery_requests() as paths:
+        for _ in range(2):
+            await api.api_resources()
+            await other.api_resources()
+    assert paths == ["/api", "/apis"]
+
+
+async def test_api_resources_cache_without_server() -> None:
+    api = await kr8s.asyncio.api()
+    server = api.auth.server
+    fetch = api.async_api_resources_uncached
+
+    async def fetch_during_reauthenticate():
+        # reauthenticate() empties the server while it reloads the credentials.
+        api.auth.server = ""
+        return await fetch()
+
+    with patch.object(api, "async_api_resources_uncached", fetch_during_reauthenticate):
+        await api.api_resources()
+    assert list(api._api_resources_cache) == [server]
+    api._api_resources_cache.clear()
+
+    with discovery_requests() as paths:
+        for _ in range(2):
+            assert await api.api_resources()
+    assert paths == ["/api", "/apis"] * 2
+    assert not api._api_resources_cache
+
+
+async def test_api_resources_cache_between_helper_calls() -> None:
+    with discovery_requests() as paths:
+        for _ in range(3):
+            assert [node async for node in kr8s.asyncio.get("nodes")]
+            assert list(kr8s.get("nodes"))
+    assert paths == ["/api", "/apis"]
 
 
 async def test_api_resources_aggregated_discovery() -> None:
