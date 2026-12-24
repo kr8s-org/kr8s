@@ -3,6 +3,7 @@
 import copy
 import datetime
 import inspect
+import json
 import pathlib
 import platform
 import tempfile
@@ -981,6 +982,129 @@ async def test_objects_from_files():
     simple_dir = CURRENT_DIR / "resources" / "simple"
     objects = await objects_from_files(simple_dir)
     assert len(objects) > 1
+
+
+async def test_objects_from_files_extensions(tmp_path):
+    def cm(name):
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}
+
+    # Files are written out of name order, so the order read back is tested.
+    (tmp_path / "e").mkdir()
+    (tmp_path / "e" / "f.yaml").write_text(yaml.dump(cm("f")))
+    (tmp_path / "b.yml").write_text(yaml.dump(cm("b")))
+    (tmp_path / "c.json").write_text(json.dumps(cm("c"), indent=4))
+    (tmp_path / "a.yaml").write_text(yaml.dump(cm("a")))
+    (tmp_path / "d.txt").write_text(yaml.dump(cm("d")))
+
+    objects = await objects_from_files(tmp_path)
+    assert [o.name for o in objects] == ["a", "b", "c"]
+    assert all(isinstance(o, ConfigMap) for o in objects)
+
+    # kubectl walks each directory in name order, depth first. A sort on
+    # whole path strings puts a-b/ before a/, and a.yaml between them.
+    (tmp_path / "a-b").mkdir()
+    (tmp_path / "a-b" / "g.yaml").write_text(yaml.dump(cm("g")))
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "h.yaml").write_text(yaml.dump(cm("h")))
+    objects = await objects_from_files(tmp_path, recursive=True)
+    assert [o.name for o in objects] == ["h", "g", "a", "b", "c", "f"]
+
+    # A file named explicitly is read whatever its extension.
+    [obj] = await objects_from_files(tmp_path / "d.txt")
+    assert obj.name == "d"
+
+
+async def test_objects_from_files_json_stream(tmp_path):
+    def cm(name):
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}
+
+    # YAML refuses both a tab in indentation and a second JSON object.
+    manifest = tmp_path / "stream.json"
+    manifest.write_text(
+        json.dumps(cm("a"), indent="\t") + "\n" + json.dumps(cm("b"), indent="\t")
+    )
+    objects = await objects_from_files(manifest)
+    assert [o.name for o in objects] == ["a", "b"]
+    assert all(isinstance(o, ConfigMap) for o in objects)
+
+    # A YAML flow mapping also starts with "{", and is not JSON.
+    manifest = tmp_path / "flow.yaml"
+    manifest.write_text("{apiVersion: v1, kind: ConfigMap, metadata: {name: c}}\n")
+    [obj] = await objects_from_files(manifest)
+    assert isinstance(obj, ConfigMap)
+    assert obj.name == "c"
+
+    # After two JSON values the stream is JSON, so a bad value raises.
+    manifest = tmp_path / "bad.json"
+    manifest.write_text(json.dumps(cm("d")) + json.dumps(cm("e")) + "{name: f}")
+    with pytest.raises(json.JSONDecodeError):
+        await objects_from_files(manifest)
+
+
+async def test_objects_from_files_list(tmp_path):
+    def cm(name):
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}
+
+    manifest = tmp_path / "lists.yaml"
+    manifest.write_text(
+        yaml.safe_dump_all(
+            [
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [
+                        cm("a"),
+                        {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "b"}},
+                    ],
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMapList",
+                    # Items of a typed list have no kind or apiVersion.
+                    "items": [{"metadata": {"name": "c"}}],
+                },
+                {"apiVersion": "v1", "kind": "List", "items": []},
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [
+                        {
+                            "apiVersion": "v1",
+                            "kind": "ConfigMapList",
+                            "items": [{"metadata": {"name": "d"}}],
+                        }
+                    ],
+                },
+                # As in kubectl, the items of an inner list come last.
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [
+                        {"apiVersion": "v1", "kind": "List", "items": [cm("f")]},
+                        cm("g"),
+                    ],
+                },
+                cm("e"),
+            ]
+        )
+    )
+    objects = await objects_from_files(manifest)
+    assert [o.kind for o in objects] == ["ConfigMap", "Pod"] + ["ConfigMap"] * 5
+    assert [o.name for o in objects] == ["a", "b", "c", "d", "g", "f", "e"]
+    assert isinstance(objects[0], ConfigMap)
+    assert isinstance(objects[1], Pod)
+    assert isinstance(objects[2], ConfigMap)
+    assert isinstance(objects[3], ConfigMap)
+    assert objects[2].version == "v1"
+
+    # A List says nothing about the kind of its items.
+    manifest.write_text(
+        yaml.safe_dump(
+            {"apiVersion": "v1", "kind": "List", "items": [{"metadata": {"name": "e"}}]}
+        )
+    )
+    with pytest.raises(KeyError, match="kind"):
+        await objects_from_files(manifest)
 
 
 async def test_objects_from_files_nested():
