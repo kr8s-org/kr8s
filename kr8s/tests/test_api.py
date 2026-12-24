@@ -239,6 +239,7 @@ async def test_get_by_name_does_not_need_list(
     )
     assert (await Pod.get(pod.name, namespace=ns, api=api)).name == pod.name
     [found] = [p async for p in api.get("pods", pod.name, namespace=ns)]
+    assert isinstance(found, Pod)
     assert found.name == pod.name
     with pytest.raises(kr8s.ServerError):
         [p async for p in api.get("pods", namespace=ns)]
