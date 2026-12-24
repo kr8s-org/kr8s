@@ -418,6 +418,15 @@ async def test_token(kubeconfig_with_token):
     assert await anext(api.get("pods", namespace=kr8s.ALL))
 
 
+async def test_whoami_without_permissions(k8s_cluster, ns):
+    k8s_cluster.kubectl("create", "serviceaccount", "nobody", "-n", ns)
+    token = k8s_cluster.kubectl("create", "token", "nobody", "-n", ns)
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {"token": token}
+    api = await kr8s.asyncio.api(kubeconfig=kubeconfig)
+    assert await api.whoami() == f"system:serviceaccount:{ns}:nobody"
+
+
 async def test_tls_skip_verify(kubeconfig_with_tls_skip_verify):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_tls_skip_verify)
     assert await anext(api.get("pods", namespace=kr8s.ALL))
