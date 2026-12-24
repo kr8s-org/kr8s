@@ -355,6 +355,9 @@ class DaemonSet(APIObjectSyncMixin, _DaemonSet):
 
 class Deployment(APIObjectSyncMixin, _Deployment):
 
+    def ready_pods(self) -> list[Pod]:  # type: ignore[override]
+        return cast(list[Pod], as_sync_func(self.async_ready_pods)())
+
     def pods(self) -> list[Pod]:  # type: ignore[override]
         return cast(list[Pod], as_sync_func(self.async_pods)())
 

@@ -40,7 +40,7 @@ from kr8s._data_utils import (
 )
 from kr8s._exceptions import NotFoundError, ServerError
 from kr8s._exec import CompletedExec, Exec
-from kr8s._types import SpecType, SupportsKeysAndGetItem
+from kr8s._types import APIObjectWithPods, SpecType, SupportsKeysAndGetItem
 from kr8s.asyncio.portforward import PortForward as AsyncPortForward
 from kr8s.portforward import LocalPortType
 from kr8s.portforward import PortForward as SyncPortForward
@@ -538,9 +538,9 @@ class APIObject:
         timeout: int | None = None,
     ) -> CompletedExec:
         """Execute a command in this object."""
-        if not hasattr(self, "ready_pods"):
+        if not isinstance(self, APIObjectWithPods):
             raise NotImplementedError(f"{self.kind} does not support exec")
-        pods: list[Pod] = await self.ready_pods()
+        pods = await self.async_ready_pods()
         if not pods:
             raise RuntimeError("No ready pods found")
         pod = pods[0]
@@ -986,6 +986,29 @@ class APIObjectSyncMixin(APIObject):
 
     def scale(self, replicas=None) -> None:  # type: ignore[override]
         return as_sync_func(self.async_scale)(replicas=replicas)
+
+    def exec(  # type: ignore[override]
+        self,
+        command: list[str],
+        *,
+        container: str | None = None,
+        stdin: str | BinaryIO | None = None,
+        stdout: BinaryIO | None = None,
+        stderr: BinaryIO | None = None,
+        check: bool = True,
+        capture_output: bool = True,
+        timeout: int | None = None,
+    ) -> CompletedExec:
+        return as_sync_func(self.async_exec)(
+            command,
+            container=container,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            check=check,
+            capture_output=capture_output,
+            timeout=timeout,
+        )
 
     def watch(self) -> Generator[tuple[str, Self]]:  # type: ignore[override]
         yield from as_sync_generator(self.async_watch)()

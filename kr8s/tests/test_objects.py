@@ -38,6 +38,7 @@ from kr8s.asyncio.objects import (
 )
 from kr8s.asyncio.portforward import PortForward
 from kr8s.objects import APIObject as SyncAPIObject
+from kr8s.objects import Deployment as SyncDeployment
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 from kr8s.objects import (
@@ -1174,6 +1175,30 @@ async def test_service_exec(nginx_service):
     assert ex.returncode == 0
 
 
+def test_service_exec_sync(nginx_service):
+    service = SyncService.get(nginx_service.name, namespace=nginx_service.namespace)
+    ex = service.exec(["date"])
+    assert isinstance(ex, CompletedExec)
+    assert ex.returncode == 0
+
+
+def test_deployment_exec_sync(example_deployment_spec):
+    example_deployment_spec["spec"]["template"]["spec"]["containers"][0][
+        "image"
+    ] = "nginx:latest"
+    deployment = SyncDeployment(example_deployment_spec)
+    deployment.create()
+    try:
+        deployment.wait("condition=Available", timeout=60)
+        [pod] = deployment.ready_pods()
+        assert isinstance(pod, SyncPod)
+        ex = deployment.exec(["date"])
+        assert isinstance(ex, CompletedExec)
+        assert ex.returncode == 0
+    finally:
+        deployment.delete()
+
+
 async def test_configmap_exec_raises():
     cm = await ConfigMap(
         {"metadata": {"name": "nginx", "namespace": "default"}, "data": {"foo": "bar"}}
@@ -1297,6 +1322,55 @@ def test_sync_new_class_is_sync():
     instance = MyResource({})
     assert not instance._asyncio
     assert not inspect.iscoroutinefunction(instance.create)
+
+
+def _public_async_methods(cls):
+    return {
+        name: getattr(cls, name)
+        for name in dir(cls)
+        if not name.startswith(("_", "async_"))
+        and (
+            inspect.iscoroutinefunction(getattr(cls, name))
+            or inspect.isasyncgenfunction(getattr(cls, name))
+        )
+    }
+
+
+def _parameters(func):
+    return [
+        (p.name, p.kind.name, p.default)
+        for p in inspect.signature(func).parameters.values()
+    ]
+
+
+def test_sync_classes_wrap_every_async_method():
+    sync_classes = [
+        cls
+        for cls in vars(kr8s.objects).values()
+        if inspect.isclass(cls)
+        and issubclass(cls, kr8s._objects.APIObjectSyncMixin)
+        and cls.__module__ == "kr8s.objects"
+    ]
+    assert sync_classes
+    # A public coroutine on a sync class is either an unwrapped async method or a stray one.
+    still_async = [
+        f"{cls.__name__}.{name}"
+        for cls in sync_classes
+        for name in _public_async_methods(cls)
+    ]
+    mismatched = [
+        f"{cls.__name__}.{name}: sync {_parameters(getattr(cls, name))}"
+        f" != async {_parameters(method)}"
+        for cls in sync_classes
+        for name, method in _public_async_methods(
+            getattr(kr8s._objects, cls.__name__)
+        ).items()
+        if _parameters(getattr(cls, name)) != _parameters(method)
+    ]
+    assert not still_async and not mismatched, (
+        f"still async on the sync API: {still_async}; "
+        f"signature mismatches: {mismatched}"
+    )
 
 
 def test_new_class_plural_suffix():
