@@ -1014,6 +1014,27 @@ async def test_objects_from_files_extensions(tmp_path):
     assert obj.name == "d"
 
 
+async def test_objects_from_files_json_stream(tmp_path):
+    def cm(name):
+        return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}
+
+    # YAML refuses both a tab in indentation and a second JSON object.
+    manifest = tmp_path / "stream.json"
+    manifest.write_text(
+        json.dumps(cm("a"), indent="\t") + "\n" + json.dumps(cm("b"), indent="\t")
+    )
+    objects = await objects_from_files(manifest)
+    assert [o.name for o in objects] == ["a", "b"]
+    assert all(isinstance(o, ConfigMap) for o in objects)
+
+    # A YAML flow mapping also starts with "{", and is not JSON.
+    manifest = tmp_path / "flow.yaml"
+    manifest.write_text("{apiVersion: v1, kind: ConfigMap, metadata: {name: c}}\n")
+    [obj] = await objects_from_files(manifest)
+    assert isinstance(obj, ConfigMap)
+    assert obj.name == "c"
+
+
 async def test_objects_from_files_list(tmp_path):
     def cm(name):
         return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}

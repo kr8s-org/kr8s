@@ -2377,9 +2377,37 @@ def _flatten(doc: Any) -> Generator[Any]:
             queue.append(item)
 
 
+def _decode_all(text: str) -> Generator[Any]:
+    """Decode a stream of JSON or YAML documents.
+
+    As in ``kubectl``, the text is a stream of JSON values when its first
+    character that is not whitespace is ``{``, whatever the file name. YAML
+    cannot parse all JSON: it refuses a tab in indentation. When a value is
+    not JSON and at most one value came before it, the rest is YAML, such as
+    a flow mapping.
+    """
+    if not text.lstrip().startswith("{"):
+        yield from yaml.safe_load_all(text)
+        return
+    decoder = json.JSONDecoder()
+    rest = text.lstrip()
+    count = 0
+    while rest:
+        try:
+            doc, end = decoder.raw_decode(rest)
+        except json.JSONDecodeError:
+            if count > 1:
+                raise
+            yield from yaml.safe_load_all(rest)
+            return
+        yield doc
+        count += 1
+        rest = rest[end:].lstrip()
+
+
 def _load_all(stream: TextIO) -> Generator[Any]:
-    """Load the documents in a YAML stream, with each list expanded into its items."""
-    for doc in yaml.safe_load_all(stream):
+    """Load the documents in a stream, with each list expanded into its items."""
+    for doc in _decode_all(stream.read()):
         yield from _flatten(doc)
 
 
