@@ -7,6 +7,8 @@ import pathlib
 import platform
 import tempfile
 import time
+import uuid
+import warnings
 from contextlib import suppress
 from unittest import mock
 
@@ -1037,6 +1039,73 @@ async def test_custom_object_from_file_reads_its_scope(example_crd_spec, tmp_pat
         assert fez.endpoint == "fezzes"
     finally:
         await crd.delete()
+
+
+async def test_custom_object_from_file_reads_its_scope_once_served(
+    example_crd_spec, tmp_path
+):
+    group = f"guessed-scope-{uuid.uuid4().hex[:8]}.example.com"
+    fezzes = [
+        {"apiVersion": f"{group}/v1", "kind": "Fez", "metadata": {"name": name}}
+        for name in ("red", "blue")
+    ]
+    manifest = tmp_path / "fez.yaml"
+    manifest.write_text(yaml.dump_all(fezzes))
+    guessed = object_from_spec(fezzes[0], allow_unknown_type=True)
+    assert guessed.namespaced is True
+    assert guessed.plural == "fezs"
+    with warnings.catch_warnings(record=True) as guesses:
+        warnings.simplefilter("always", UserWarning)
+        red, blue = await objects_from_files(manifest)
+    # Discovery is asked once per kind, not once per document.
+    assert [w.category for w in guesses].count(UserWarning) == 1
+    assert type(red) is type(guessed)
+    assert type(blue) is type(guessed)
+
+    spec = copy.deepcopy(example_crd_spec)
+    spec["metadata"]["name"] = f"fezzes.{group}"
+    spec["spec"]["group"] = group
+    spec["spec"]["scope"] = "Cluster"
+    spec["spec"]["names"] = {"plural": "fezzes", "singular": "fez", "kind": "Fez"}
+    crd = await CustomResourceDefinition(spec)
+    await crd.create()
+    try:
+        # Discovery answers 404 for a moment after the CRD is created.
+        with anyio.fail_after(60):
+            while True:
+                with warnings.catch_warnings(record=True) as guesses:
+                    warnings.simplefilter("always", UserWarning)
+                    fez, blue = await objects_from_files(manifest)
+                if UserWarning not in [w.category for w in guesses]:
+                    break
+                await anyio.sleep(0.1)  # pragma: no cover
+        assert fez.namespaced is False
+        assert fez.plural == "fezzes"
+        assert type(blue) is type(fez)
+        again, _ = await objects_from_files(manifest)
+        assert type(again) is type(fez)
+        await fez.create()
+        assert await fez.exists()
+        await fez.delete()
+    finally:
+        await crd.delete()
+
+
+async def test_custom_object_from_file_keeps_subclass_of_guess(tmp_path):
+    group = f"guessed-subclass-{uuid.uuid4().hex[:8]}.example.com"
+    spec = {"apiVersion": f"{group}/v1", "kind": "Fez", "metadata": {"name": "red"}}
+    manifest = tmp_path / "fez.yaml"
+    manifest.write_text(yaml.dump(spec))
+    guessed = type(object_from_spec(spec, allow_unknown_type=True))
+
+    class MyFez(guessed):
+        pass
+
+    with warnings.catch_warnings(record=True) as guesses:
+        warnings.simplefilter("always", UserWarning)
+        [fez] = await objects_from_files(manifest)
+    assert UserWarning not in [w.category for w in guesses]
+    assert type(fez) is MyFez
 
 
 async def test_custom_object_from_file_ignores_other_groups(tmp_path, ensure_gc):

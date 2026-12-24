@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import warnings
+import weakref
 from collections.abc import AsyncGenerator, Generator
 from typing import (
     Any,
@@ -2281,6 +2282,17 @@ def new_class(
         )
 
 
+# A set, not a class attribute: a subclass of a guessed class is not a guess.
+_guessed_classes: weakref.WeakSet[type[APIObject]] = weakref.WeakSet()
+
+
+def _new_guessed_class(kind: str, version: str, asyncio: bool) -> type[APIObject]:
+    """`new_class` with the default scope and plural, marked as a guess."""
+    cls = new_class(kind, version, asyncio=asyncio)
+    _guessed_classes.add(cls)
+    return cls
+
+
 def object_from_spec(
     spec: dict,
     api: Api | None = None,
@@ -2305,7 +2317,7 @@ def object_from_spec(
         cls = get_class(spec["kind"], spec["apiVersion"], _asyncio=_asyncio)
     except KeyError:
         if allow_unknown_type:
-            cls = new_class(spec["kind"], spec["apiVersion"], asyncio=_asyncio)
+            cls = _new_guessed_class(spec["kind"], spec["apiVersion"], _asyncio)
         else:
             raise
     return cls(spec, api=api)
@@ -2314,13 +2326,20 @@ def object_from_spec(
 async def _object_from_spec_discovered(
     spec: dict,
     api: Api,
+    asked: set[type[APIObject]],
     _asyncio: bool = True,
 ) -> APIObject:
-    """`object_from_spec`, with an unknown kind's scope and plural from discovery."""
+    """`object_from_spec`, with an unknown kind's scope and plural from discovery.
+
+    A guessed class is asked about again, because its CRD may be served by now.
+    ``asked`` holds the guessed classes that discovery has already failed for.
+    """
     try:
-        return object_from_spec(spec, api=api, _asyncio=_asyncio)
+        cls = get_class(spec["kind"], spec["apiVersion"], _asyncio=_asyncio)
     except KeyError:
-        pass
+        cls = None
+    if cls is not None and (cls not in _guessed_classes or cls in asked):
+        return cls(spec, api=api)
     kind, version = spec["kind"], spec["apiVersion"]
     lookup = f"{kind}.{version}" if "/" in version else f"{kind}/{version}"
     try:
@@ -2331,7 +2350,9 @@ async def _object_from_spec_discovered(
     except (ValueError, ServerError) as e:
         # A manifest is often loaded before its CRD is applied: guess, as before.
         warnings.warn(f"{e} Assuming {kind} is namespaced.", stacklevel=1)
-        cls = new_class(kind, version, asyncio=_asyncio)
+        if cls is None:
+            cls = _new_guessed_class(kind, version, _asyncio)
+        asked.add(cls)
     else:
         cls = new_class(
             kind, version, asyncio=_asyncio, namespaced=namespaced, plural=plural
@@ -2401,12 +2422,13 @@ async def objects_from_files(
     if not api:
         api = await kr8s.asyncio.api(_asyncio=_asyncio)
     objects = []
+    asked: set[type[APIObject]] = set()
     for file in files:
         with open(file) as f:
             for doc in yaml.safe_load_all(f):
                 if doc is not None:
                     obj = await _object_from_spec_discovered(
-                        doc, api=api, _asyncio=_asyncio
+                        doc, api=api, asked=asked, _asyncio=_asyncio
                     )
                     if _asyncio:
                         await obj
