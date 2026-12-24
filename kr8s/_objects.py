@@ -1312,6 +1312,10 @@ class Pod(APIObject):
         params: dict[Any, Any] = {}
         if follow:
             params["follow"] = "true"
+        if container is None:
+            if "spec" not in self.raw:
+                await self.async_refresh()
+            container = self.spec.containers[0].name
         if container is not None:
             params["container"] = container
         if pretty is not None:
