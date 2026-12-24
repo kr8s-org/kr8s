@@ -8,7 +8,7 @@ import pathlib
 import re
 import sys
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from typing import (
     Any,
     BinaryIO,
@@ -1136,19 +1136,29 @@ def _drain_refuses(
     return None
 
 
+def _status_causes(error: ServerError) -> list:
+    status: dict = error.status if isinstance(error.status, dict) else {}
+    return status.get("details", {}).get("causes", [])
+
+
 def _namespace_terminating(error: ServerError) -> bool:
     if not (error.response is not None and error.response.status_code == 403):
         return False
-    status: dict = error.status if isinstance(error.status, dict) else {}
-    causes = status.get("details", {}).get("causes", [])
+    causes = _status_causes(error)
     return any(cause.get("type") == "NamespaceTerminating" for cause in causes)
 
 
-async def _evict_until_gone(pod: Pod, grace_period: int | None) -> None:
+async def _evict_until_gone(
+    pod: Pod,
+    grace_period: int | None,
+    on_eviction: Callable[[str | None], None] | None = None,
+) -> None:
     uid = pod.metadata.get("uid")
     while True:
         try:
             await pod.async_evict(grace_period=grace_period)
+            if on_eviction is not None:
+                on_eviction(None)
             break
         except NotFoundError:
             return
@@ -1166,6 +1176,10 @@ async def _evict_until_gone(pod: Pod, grace_period: int | None) -> None:
                     break
             elif not refused:
                 raise
+            if on_eviction is not None:
+                # The message is generic. Its causes name the budget.
+                causes = _status_causes(e)
+                on_eviction(" ".join([str(e), *(c.get("message", "") for c in causes)]))
             await anyio.sleep(EVICTION_RETRY_SECONDS)
     # A controller can create a Pod with the same name at once, as a
     # StatefulSet does, so the Pod is gone when its uid is.
@@ -1264,9 +1278,13 @@ class Node(APIObject):
             ValueError: If a Pod needs ``force`` or ``delete_emptydir_data``.
                 No Pod is evicted then, and the node stays cordoned, as
                 with ``kubectl drain``.
-            ServerError: If an eviction fails. The other evictions finish
-                first, and the first failure is raised.
-            TimeoutError: If the timeout expires.
+            ServerError, APITimeoutError, httpx.HTTPError: If an eviction
+                fails. The other evictions finish first, then the first
+                failure is raised.
+            TimeoutError: If the timeout expires. The message names each Pod
+                that is left, why its last eviction was refused, and the
+                Pods whose eviction failed. The first failure, if any, is
+                its ``__cause__``.
         """
         return await self.async_drain(
             timeout=timeout,
@@ -1285,7 +1303,12 @@ class Node(APIObject):
     ) -> None:
         await self.async_cordon()
         assert self.api
-        with anyio.fail_after(timeout):
+        # The Pods not gone yet, by "namespace/name", and what their last
+        # eviction got.
+        left: dict[str, str | None] = {}
+        errors: list[Exception] = []
+        listed = False
+        with anyio.move_on_after(timeout) as scope:
             pods = [
                 cast(Pod, pod)
                 async for pod in self.api.async_get(
@@ -1295,6 +1318,7 @@ class Node(APIObject):
                 )
                 if _drain_evicts(pod)
             ]
+            listed = True
             refused = [
                 f"{pod.namespace}/{pod.name} {reason}"
                 for pod in pods
@@ -1304,19 +1328,41 @@ class Node(APIObject):
                 raise ValueError(
                     f"Cannot drain node {self.name}: " + "; ".join(refused)
                 )
-            errors: list[ServerError] = []
 
             async def evict(pod: Pod) -> None:
+                key = f"{pod.namespace}/{pod.name}"
+                left[key] = None
+
+                def on_eviction(reason: str | None) -> None:
+                    left[key] = reason or "evicted, waiting for it to go"
+
                 try:
-                    await _evict_until_gone(pod, grace_period)
-                except ServerError as e:
+                    await _evict_until_gone(pod, grace_period, on_eviction)
+                # Cancellation is not an Exception, so a Pod that the
+                # timeout cuts off stays in left.
+                except Exception as e:
                     errors.append(e)
+                    left[key] = f"{type(e).__name__}: {e}"
+                else:
+                    del left[key]
 
             async with anyio.create_task_group() as tg:
                 for pod in pods:
                     tg.start_soon(evict, pod)
             if errors:
                 raise errors[0]
+        if scope.cancelled_caught:
+            if not listed:
+                raise TimeoutError(
+                    f"Timed out draining node {self.name} before its Pods were listed"
+                )
+            raise TimeoutError(
+                f"Timed out draining node {self.name}. Pods left: "
+                + ", ".join(
+                    f"{key} ({reason})" if reason else key
+                    for key, reason in left.items()
+                )
+            ) from (errors[0] if errors else None)
 
     @property
     def taints(self) -> Box:

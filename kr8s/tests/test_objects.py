@@ -1082,7 +1082,7 @@ async def test_drain_evicts_every_pod_then_raises_the_first_error(
     response = httpx.Response(500, request=httpx.Request("POST", "http://x"))
     evicted = []
 
-    async def fail_one(pod, grace_period):
+    async def fail_one(pod, grace_period, on_eviction):
         if pod.name == one.name:
             raise kr8s.ServerError("Internal Server Error", response=response)
         await anyio.sleep(0.5)
@@ -1094,6 +1094,84 @@ async def test_drain_evicts_every_pod_then_raises_the_first_error(
     assert evicted == [two.name]
     for pod in (one, two):
         await pod.delete(grace_period=0)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ConnectError("Connection refused"),
+        kr8s.APITimeoutError("Timeout while waiting for the Kubernetes API server"),
+    ],
+)
+async def test_drain_raises_a_non_server_error_as_is(
+    example_pod_spec, kubeletless_node, failure
+):
+    # A real cluster cannot fail the connection on demand.
+    node = kubeletless_node
+    pod = await _pod_on(node, example_pod_spec, f"{node.name}-one")
+    try:
+        with mock.patch.object(Pod, "async_evict", side_effect=failure):
+            with pytest.raises(type(failure)):
+                await node.drain(timeout=60, force=True)
+    finally:
+        await pod.delete(grace_period=0)
+
+
+async def test_drain_timeout_names_the_pods_left(example_pod_spec, kubeletless_node):
+    node = kubeletless_node
+    pod = await _pod_on(node, example_pod_spec, f"{node.name}-one")
+    # No kubelet runs the Pod. The eviction ignores budgets for a Pending
+    # Pod, so the Pod is marked as running.
+    await pod.patch({"status": {"phase": "Running"}}, subresource="status")
+    # The budget does not select this Pod, whose eviction fails.
+    failing_spec = copy.deepcopy(example_pod_spec)
+    failing_spec["metadata"]["labels"] = {"kr8s-test": "fails"}
+    failing = await _pod_on(node, failing_spec, f"{node.name}-fails")
+    failure = httpx.ConnectError("Connection refused")
+    evict = Pod.async_evict
+
+    async def fail_one(self, grace_period=None):
+        if self.name == failing.name:
+            raise failure
+        await evict(self, grace_period=grace_period)
+
+    pdb = await PodDisruptionBudget(
+        {
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": pod.name, "namespace": pod.namespace},
+            "spec": {
+                "minAvailable": 1,
+                "selector": {"matchLabels": {"hello": "world"}},
+            },
+        }
+    )
+    await pdb.create()
+    try:
+        await pdb.wait("jsonpath='{.status.expectedPods}'=1", timeout=30)
+        with mock.patch("kr8s._objects.EVICTION_RETRY_SECONDS", 0.1):
+            with mock.patch.object(Pod, "async_evict", fail_one):
+                with pytest.raises(TimeoutError) as e:
+                    await node.drain(timeout=3, force=True)
+        message = str(e.value)
+        assert f"{pod.namespace}/{pod.name}" in message
+        assert f"The disruption budget {pdb.name} needs" in message
+        assert f"{failing.namespace}/{failing.name} (ConnectError" in message
+        assert e.value.__cause__ is failure
+    finally:
+        await pdb.delete()
+        await pod.delete(grace_period=0)
+        await failing.delete(grace_period=0)
+
+
+async def test_drain_timeout_before_the_pods_are_listed(kubeletless_node):
+    async def hang(*args, **kwargs):
+        await anyio.sleep_forever()
+        yield
+
+    with mock.patch.object(Api, "async_get", hang):
+        with pytest.raises(TimeoutError, match="before its Pods were listed"):
+            await kubeletless_node.drain(timeout=0.1)
 
 
 async def test_drain_waits_for_the_evicted_pod_not_its_name(example_pod_spec):
