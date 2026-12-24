@@ -338,9 +338,16 @@ class Service(APIObjectSyncMixin, _Service):
         return as_sync_func(self.async_ready)()
 
     def portforward(
-        self, remote_port, local_port="match", address="127.0.0.1"
+        self,
+        remote_port,
+        local_port="match",
+        address="127.0.0.1",
+        *,
+        map_service_port=False,
     ) -> PortForward:
-        pf = super().portforward(remote_port, local_port, address)
+        pf = super().portforward(
+            remote_port, local_port, address, map_service_port=map_service_port
+        )
         assert isinstance(pf, PortForward)
         return pf
 

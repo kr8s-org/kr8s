@@ -61,7 +61,9 @@ async def nginx_pod(k8s_cluster, example_pod_spec):
         "nginx-" + example_pod_spec["metadata"]["name"]
     )
     example_pod_spec["spec"]["containers"][0]["image"] = "nginx:latest"
-    example_pod_spec["spec"]["containers"][0]["ports"] = [{"containerPort": 80}]
+    example_pod_spec["spec"]["containers"][0]["ports"] = [
+        {"containerPort": 80, "name": "http"}
+    ]
     example_pod_spec["spec"]["containers"][0]["readinessProbe"] = {
         "httpGet": {"path": "/", "port": 80},
         "initialDelaySeconds": 0,
@@ -892,6 +894,117 @@ async def test_service_port_forward_start_stop(nginx_service):
 
     await pf.stop()
     assert pf._bg_task is None
+
+
+@pytest.mark.parametrize("target_port", [80, "http"])
+async def test_service_port_forward_service_port(nginx_service, target_port):
+    await nginx_service.patch(
+        {"spec": {"ports": [{"port": 8080, "targetPort": target_port}]}}
+    )
+    pf = nginx_service.portforward(8080, map_service_port=True)
+    assert pf.local_port == 8080
+    pf = nginx_service.portforward(8080, local_port=None, map_service_port=True)
+    async with pf as port:
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as session:
+            resp = await session.get(f"http://localhost:{port}/")
+            assert resp.status_code == 200
+
+
+def test_service_port_forward_service_port_sync(nginx_service):
+    nginx_service = SyncService.get(
+        nginx_service.name, namespace=nginx_service.namespace
+    )
+    nginx_service.patch({"spec": {"ports": [{"port": 8080, "targetPort": 80}]}})
+    with nginx_service.portforward(
+        8080, local_port=None, map_service_port=True
+    ) as port:
+        with httpx.Client(timeout=DEFAULT_TIMEOUT) as session:
+            resp = session.get(f"http://localhost:{port}/")
+            assert resp.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "service_spec,expected",
+    [
+        ({"ports": [{"port": 80, "targetPort": 9376}]}, 9376),
+        ({"ports": [{"port": 80}]}, 80),
+        ({"ports": [{"port": 80, "targetPort": 0}]}, 80),
+        ({"ports": [{"port": 80, "targetPort": "http"}]}, 8080),
+        ({"ports": [{"port": 80, "targetPort": "init"}]}, 9000),
+        ({"clusterIP": "None", "ports": [{"port": 80, "targetPort": 9376}]}, 80),
+    ],
+)
+def test_service_port_forward_target_port(service_spec, expected):
+    service = Service({"metadata": {"name": "foo"}, "spec": service_spec})
+    pod = Pod(
+        {
+            "metadata": {"name": "foo"},
+            "spec": {
+                "containers": [
+                    {"name": "sidecar"},
+                    {"name": "web", "ports": [{"containerPort": 8080, "name": "http"}]},
+                ],
+                "initContainers": [
+                    {"name": "init", "ports": [{"containerPort": 9000, "name": "init"}]}
+                ],
+            },
+        }
+    )
+    pf = PortForward(service, 80, map_service_port=True)
+    assert pf._pod_port(pod) == expected
+    assert PortForward(service, 80)._pod_port(pod) == 80
+
+
+async def test_service_port_forward_target_port_errors():
+    service = Service(
+        {
+            "metadata": {"name": "foo"},
+            "spec": {"ports": [{"port": 80, "targetPort": "http"}]},
+        }
+    )
+    pod = Pod({"metadata": {"name": "foo"}, "spec": {"containers": [{"name": "c"}]}})
+    with pytest.raises(ValueError, match="does not have a service port 8080"):
+        PortForward(service, 8080, map_service_port=True)
+    with pytest.raises(ValueError, match="does not have a service port 80"):
+        PortForward(Service({"metadata": {"name": "foo"}}), 80, map_service_port=True)
+    with pytest.raises(ValueError, match="can only be used with a Service"):
+        PortForward(pod, 80, map_service_port=True)
+    pf = PortForward(service, 80, map_service_port=True)
+    pf.pod = pod
+    with pytest.raises(ValueError, match="does not have a named port http"):
+        async with pf._connect_websocket():
+            pass  # pragma: no cover
+    assert pf.pod is None
+
+
+async def test_service_port_forward_str_port_without_mapping():
+    service = Service({"metadata": {"name": "foo"}, "spec": {"ports": []}})
+    pod = Pod({"metadata": {"name": "foo"}, "spec": {"containers": [{"name": "c"}]}})
+    pf = PortForward(service, "8080", local_port=None)  # type: ignore[arg-type]
+    async with pf:
+        assert pf.pod is None
+    assert pf._pod_port(pod) == "8080"
+
+
+def test_service_port_forward_udp():
+    udp = {"port": 53, "targetPort": 5353, "protocol": "UDP"}
+    tcp = {"port": 53, "targetPort": 5353, "protocol": "TCP"}
+    service = Service({"metadata": {"name": "foo"}, "spec": {"ports": [udp]}})
+    with pytest.raises(ValueError, match="UDP protocol is not supported for 53"):
+        PortForward(service, 53, map_service_port=True)
+    service = Service({"metadata": {"name": "foo"}, "spec": {"ports": [udp, tcp]}})
+    assert PortForward(service, 53, map_service_port=True)._target_port == 5353
+
+
+async def test_service_port_forward_named_target_port_missing(nginx_service):
+    await nginx_service.patch(
+        {"spec": {"ports": [{"port": 8080, "targetPort": "missing"}]}}
+    )
+    pf = nginx_service.portforward(8080, local_port=None, map_service_port=True)
+    with pytest.raises(ValueError, match="does not have a named port missing"):
+        async with pf:
+            pass  # pragma: no cover
+    assert not pf.servers
 
 
 async def test_unsupported_port_forward():
