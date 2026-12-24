@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import anyio
 import httpx
+import httpx_ws
 import pytest
 from packaging.version import parse as parse_version
 
@@ -510,6 +511,104 @@ async def test_stream_error_raises_server_error() -> None:
         ):
             pass  # pragma: no cover
     assert e.value.response.status_code == 404
+
+
+def _fake_aconnect_ws(statuses, seen_tokens):
+    @asynccontextmanager
+    async def aconnect_ws(client, url, **kwargs):
+        # The headers the upgrade request is sent with, auth flow included.
+        request = client.build_request("GET", url)
+        if client.auth is not None:
+            request = await anext(client.auth.async_auth_flow(request))
+        seen_tokens.append(request.headers.get("Authorization"))
+        status = statuses.pop(0)
+        if status != 101:
+            raise httpx_ws.WebSocketUpgradeError(
+                httpx.Response(status, request=httpx.Request("GET", url))
+            )
+        yield "websocket"
+
+    return aconnect_ws
+
+
+async def test_open_websocket_reauthenticates_on_upgrade_401() -> None:
+    api = await kr8s.asyncio.api()
+
+    async def reauthenticate():
+        api.auth.token = "renewed"
+
+    seen_tokens: list = []
+    try:
+        with (
+            patch.object(api.auth, "token", "expired"),
+            patch.object(
+                api.auth, "reauthenticate", AsyncMock(side_effect=reauthenticate)
+            ) as reauth,
+            patch.object(
+                httpx_ws, "aconnect_ws", _fake_aconnect_ws([401, 101], seen_tokens)
+            ),
+        ):
+            await api._create_session()
+            async with api.open_websocket(version="v1", url="pods") as ws:
+                assert ws == "websocket"
+    finally:
+        await api._create_session()
+    reauth.assert_awaited_once()
+    assert seen_tokens == ["Bearer expired", "Bearer renewed"]
+
+
+@pytest.mark.parametrize(
+    "statuses, reauths",
+    [([400], 0), ([403], 0), ([500], 0), ([401] * 4, 3)],
+)
+async def test_open_websocket_upgrade_error_raises(statuses, reauths) -> None:
+    api = await kr8s.asyncio.api()
+    attempts = len(statuses)
+    seen_tokens: list = []
+    with (
+        patch.object(api.auth, "reauthenticate", AsyncMock()) as reauth,
+        patch.object(api, "_create_session", AsyncMock()),
+        patch.object(httpx_ws, "aconnect_ws", _fake_aconnect_ws(statuses, seen_tokens)),
+    ):
+        with pytest.raises(httpx_ws.WebSocketUpgradeError):
+            async with api.open_websocket(version="v1", url="pods"):
+                pass  # pragma: no cover
+    assert reauth.await_count == reauths
+    assert len(seen_tokens) == attempts
+
+
+async def test_open_websocket_does_not_retry_after_connecting() -> None:
+    api = await kr8s.asyncio.api()
+    seen_tokens: list = []
+    with (
+        patch.object(api.auth, "reauthenticate", AsyncMock()) as reauth,
+        patch.object(httpx_ws, "aconnect_ws", _fake_aconnect_ws([101], seen_tokens)),
+    ):
+        with pytest.raises(httpx_ws.WebSocketUpgradeError):
+            async with api.open_websocket(version="v1", url="pods"):
+                raise httpx_ws.WebSocketUpgradeError(
+                    httpx.Response(401, request=httpx.Request("GET", "pods"))
+                )
+    reauth.assert_not_awaited()
+    assert len(seen_tokens) == 1
+
+
+async def test_open_websocket_disconnect_error_raises() -> None:
+    api = await kr8s.asyncio.api()
+
+    @asynccontextmanager
+    async def aconnect_ws(client, url, **kwargs):
+        raise httpx_ws.WebSocketDisconnect(code=1011)
+        yield  # pragma: no cover
+
+    with (
+        patch.object(api.auth, "reauthenticate", AsyncMock()) as reauth,
+        patch.object(httpx_ws, "aconnect_ws", aconnect_ws),
+    ):
+        with pytest.raises(httpx_ws.WebSocketDisconnect):
+            async with api.open_websocket(version="v1", url="pods"):
+                pass  # pragma: no cover
+    reauth.assert_not_awaited()
 
 
 async def test_lookup_kind():

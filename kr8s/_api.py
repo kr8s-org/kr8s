@@ -299,6 +299,8 @@ class Api:
         if self.auth.tls_server_name:
             kwargs["extensions"] = {"sni_hostname": self.auth.tls_server_name}
         auth_attempts = 0
+        session: httpx.AsyncClient | None = None
+        connected = False
         while True:
             try:
                 with _httpx_ws_exception_fixer():
@@ -306,15 +308,28 @@ class Api:
                         async with httpx_ws.aconnect_ws(
                             client=session, **kwargs
                         ) as response:
+                            connected = True
                             yield response
+            except httpx_ws.WebSocketUpgradeError as e:
+                # A 401 may mean expired credentials: reauthenticate and retry.
+                # A 403 is a denial (RBAC, an admission webhook): raise it.
+                # Never retry once connected: the error came from the caller.
+                if (
+                    e.response.status_code == 401
+                    and auth_attempts < 3
+                    and session
+                    and not connected
+                ):
+                    logger.debug(
+                        f"Unauthorized {e.response.status_code} error, reauthenticating attempt {auth_attempts}"
+                    )
+                    auth_attempts += 1
+                    await self._renew_session(session)
+                    continue
+                raise
             except httpx_ws.WebSocketDisconnect as e:
                 if e.code and e.code != 1000:
-                    if e.code in (401, 403) and auth_attempts < 3:
-                        auth_attempts += 1
-                        await self.auth.reauthenticate()
-                        continue
-                    else:
-                        raise
+                    raise
             break
 
     async def version(self) -> dict:
