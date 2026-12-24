@@ -183,6 +183,7 @@ class Api:
         auth_attempts = 0
         ssl_attempts = 0
         while True:
+            yielded = False
             try:
                 if stream:
                     assert self._session
@@ -192,17 +193,20 @@ class Api:
                             # https://github.com/encode/httpx/discussions/1856#discussioncomment-1316674
                             await response.aread()
                             response.raise_for_status()
+                        yielded = True
                         yield response
                 else:
                     assert self._session
                     response = await self._session.request(**kwargs)
                     if raise_for_status:
                         response.raise_for_status()
+                    yielded = True
                     yield response
             except httpx.HTTPStatusError as e:
                 # A 401 may mean expired credentials: reauthenticate and retry.
                 # A 403 is a denial (RBAC, an admission webhook): raise it.
-                if e.response.status_code == 401 and auth_attempts < 3:
+                # Never retry after yielding: a second yield breaks the context manager.
+                if e.response.status_code == 401 and auth_attempts < 3 and not yielded:
                     logger.debug(
                         f"Unauthorized {e.response.status_code} error, reauthenticating attempt {auth_attempts}"
                     )

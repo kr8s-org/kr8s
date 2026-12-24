@@ -419,6 +419,22 @@ async def test_forbidden_does_not_reauthenticate() -> None:
     reauthenticate.assert_not_awaited()
 
 
+async def test_unauthorized_in_caller_block_not_retried() -> None:
+    api = await kr8s.asyncio.api()
+    unauthorized = httpx.Response(
+        401, request=httpx.Request("GET", "https://example.com")
+    )
+    assert api._session
+    send = AsyncMock(wraps=api._session.request)
+    with patch.object(api._session, "request", send):
+        with patch.object(api.auth, "reauthenticate", AsyncMock()) as reauthenticate:
+            with pytest.raises(kr8s.ServerError):
+                async with api.call_api("GET", version="", base="/version"):
+                    unauthorized.raise_for_status()
+    assert send.await_count == 1
+    reauthenticate.assert_not_awaited()
+
+
 async def test_lookup_kind():
     api = await kr8s.asyncio.api()
 
