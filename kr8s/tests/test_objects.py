@@ -311,6 +311,52 @@ async def test_nonexistant():
         await pod.exists(ensure=True)
 
 
+async def test_exists_unresolved_generate_name():
+    pod = await Pod.gen(generate_name="nonexistant-", image="nginx:latest")
+    assert not await pod.exists()
+
+
+async def test_exists_forbidden(k8s_cluster, ns):
+    k8s_cluster.kubectl("create", "serviceaccount", "no-rbac", "-n", ns)
+    token = k8s_cluster.kubectl("create", "token", "no-rbac", "-n", ns).strip()
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {"token": token}
+    api = await kr8s.asyncio.api(kubeconfig=kubeconfig)
+    secret = await Secret({"metadata": {"name": "absent", "namespace": ns}}, api=api)
+    with pytest.raises(kr8s.ServerError) as excinfo:
+        await secret.exists()
+    assert excinfo.value.response.status_code == 403
+    with pytest.raises(kr8s.ServerError) as excinfo:
+        await secret.exists(ensure=True)
+    assert excinfo.value.response.status_code == 403
+
+
+async def test_exists_unauthorized_reauthenticates(k8s_cluster):
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {"token": "invalid-token-12345"}
+    with mock.patch.object(Api, "_check_version", new_callable=mock.AsyncMock):
+        api = await kr8s.asyncio.api(kubeconfig=kubeconfig)
+    pod = await Pod({"metadata": {"name": "absent", "namespace": "default"}}, api=api)
+    with (
+        mock.patch.object(api.auth, "reauthenticate") as reauthenticate,
+        pytest.raises(kr8s.ServerError) as excinfo,
+    ):
+        await pod.exists()
+    assert excinfo.value.response.status_code == 401
+    assert reauthenticate.await_count == 3
+
+
+async def test_exists_server_unavailable():
+    pod = await Pod({"metadata": {"name": "absent", "namespace": "default"}})
+    response = httpx.Response(503, request=httpx.Request("GET", "https://kr8s.test"))
+    with (
+        mock.patch.object(httpx.AsyncClient, "request", return_value=response),
+        pytest.raises(kr8s.ServerError) as excinfo,
+    ):
+        await pod.exists()
+    assert excinfo.value.response.status_code == 503
+
+
 async def test_pod_kind_api_raw():
     pod = await Pod(
         {

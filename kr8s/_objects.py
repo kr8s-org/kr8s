@@ -337,7 +337,18 @@ class APIObject:
         )
 
     async def exists(self, ensure=False) -> bool:
-        """Check if this object exists in Kubernetes."""
+        """Check if this object exists in Kubernetes.
+
+        Args:
+            ensure: Raise an error if the object does not exist.
+
+        Returns:
+            True if the object exists, False if it does not.
+
+        Raises:
+            NotFoundError: If ``ensure`` is True and the object does not exist.
+            ServerError: If the API server returns any error other than 404.
+        """
         return await self.async_exists(ensure=ensure)
 
     async def async_exists(self, ensure=False) -> bool:
@@ -349,13 +360,13 @@ class APIObject:
                 version=self.version,
                 url=f"{self.endpoint}/{self.name}",
                 namespace=self.namespace,
-                raise_for_status=False,
-            ) as resp:
-                status = resp.status_code
+            ):
+                return True
+        except ServerError as e:
+            if not (e.response and e.response.status_code == 404):
+                raise e
         except ValueError:
-            status = 400
-        if status == 200:
-            return True
+            pass
         if ensure:
             raise NotFoundError(
                 f"Object {self.name} does not exist in {self.namespace}"
