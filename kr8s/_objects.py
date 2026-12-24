@@ -38,7 +38,7 @@ from kr8s._data_utils import (
     list_dict_unpack,
     xdict,
 )
-from kr8s._exceptions import NotFoundError, ServerError
+from kr8s._exceptions import ExecError, NotFoundError, ServerError
 from kr8s._exec import CompletedExec, Exec
 from kr8s._types import SpecType, SupportsKeysAndGetItem
 from kr8s.asyncio.portforward import PortForward as AsyncPortForward
@@ -1406,8 +1406,18 @@ class Pod(APIObject):
         capture_output: bool = True,
         timeout: int | None = None,
     ) -> CompletedExec:
-        while not await self.async_ready():
-            await anyio.sleep(0.1)
+        with anyio.fail_after(timeout):
+            while True:
+                await self.async_refresh()
+                phase = self.status.get("phase")
+                if phase in ("Succeeded", "Failed"):
+                    raise ExecError(
+                        "cannot exec into a container in a completed pod; "
+                        f"current phase is {phase}"
+                    )
+                if phase == "Running":
+                    break
+                await anyio.sleep(0.1)
 
         ex = Exec(
             self,
@@ -1456,10 +1466,17 @@ class Pod(APIObject):
             capture_output:
                 If True, store stdout and stderr from the container in an attribute.
             timeout:
-                If set, timeout for recieving bytes.
+                If set, the most seconds to wait for the Pod to reach phase
+                Running, and the most seconds to wait for each message from
+                the container.
 
         Returns:
             A :class:`kr8s._exec.CompletedExec` object.
+
+        Raises:
+            ExecError: If the Pod has completed, or if ``check`` is True and the
+                command fails.
+            TimeoutError: If the Pod does not start running within ``timeout``.
 
         Example:
             >>> from kr8s.objects import Pod
