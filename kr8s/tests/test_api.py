@@ -434,6 +434,76 @@ async def test_lookup_kind():
     )
 
 
+async def test_lookup_kind_group_prefix_and_version():
+    api = await kr8s.asyncio.api()
+
+    assert await api.lookup_kind("storageclasses.storage") == (
+        "storageclass.storage.k8s.io/v1",
+        "storageclasses",
+        False,
+    )
+    assert await api.lookup_kind("deployments/v1") == (
+        "deployment.apps/v1",
+        "deployments",
+        True,
+    )
+
+
+def _discovered(version, name, singular, kind):
+    return {
+        "version": version,
+        "name": name,
+        "singularName": singular,
+        "kind": kind,
+        "namespaced": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "lookup,expected",
+    [
+        ("networkpolicies.projectcalico.org", "projectcalico.org/v3"),
+        ("networkpolicies.crd.projectcalico.org", "crd.projectcalico.org/v1"),
+        ("storageclasses.storage", "storage.k8s.io/v1"),
+        ("widgets/v1", "example.com/v1"),
+        ("widgets.example.com/v1", "example.com/v1"),
+        ("gadgets.example.com", "example.com/v1"),
+    ],
+)
+async def test_lookup_kind_matches_group_and_version_exactly(lookup, expected):
+    api = await kr8s.asyncio.api()
+    resources = AsyncMock(
+        return_value=[
+            _discovered(
+                "crd.projectcalico.org/v1",
+                "networkpolicies",
+                "networkpolicy",
+                "NetworkPolicy",
+            ),
+            _discovered(
+                "projectcalico.org/v3",
+                "networkpolicies",
+                "networkpolicy",
+                "NetworkPolicy",
+            ),
+            _discovered(
+                "decoy.example.com/v1", "storageclasses", "storageclass", "StorageClass"
+            ),
+            _discovered(
+                "storage.k8s.io/v1", "storageclasses", "storageclass", "StorageClass"
+            ),
+            _discovered("example.com/v1beta1", "widgets", "widget", "Widget"),
+            _discovered("example.com/v1", "widgets", "widget", "Widget"),
+            _discovered("example.com.au/v1", "gadgets", "gadget", "Gadget"),
+            _discovered("example.com/v1", "gadgets", "gadget", "Gadget"),
+        ]
+    )
+    with patch.object(api, "async_api_resources", resources):
+        with patch.object(api, "async_api_resources_uncached", resources):
+            kind, _, _ = await api.lookup_kind(lookup)
+    assert kind.split(".", 1)[1] == expected
+
+
 async def test_nonexisting_resource_type():
     api = await kr8s.asyncio.api()
 
