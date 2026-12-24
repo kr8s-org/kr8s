@@ -611,8 +611,12 @@ class APIObject:
                     )
                 expression = matches.group("expression")
                 condition = matches.group("condition")
-                [value] = [str(v) for v in jsonpath.findall(expression, self.raw)]
-                results.append(str(value) == str(condition))
+                values = [str(v) for v in jsonpath.findall(expression, self.raw)]
+                if len(values) > 1:
+                    raise ValueError(
+                        f"jsonpath expression '{expression}' matches more than one value: {values}"
+                    )
+                results.append(values == [str(condition)])
             else:
                 raise ValueError(f"Unknown condition type {condition}")
         if mode == "any":

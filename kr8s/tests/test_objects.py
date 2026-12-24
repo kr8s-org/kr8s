@@ -208,6 +208,20 @@ async def test_pod_wait_multiple_conditions(example_pod_spec):
     await pod.delete()
 
 
+async def test_wait_jsonpath_missing_field(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    assert not await pod._test_conditions(["jsonpath='{.status.phase}'=Running"])
+    pod.raw["status"] = {"phase": "Running"}
+    assert await pod._test_conditions(["jsonpath='{.status.phase}'=Running"])
+
+
+async def test_wait_jsonpath_multiple_matches(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    pod.raw["spec"]["containers"].append({"name": "second", "image": "pause"})
+    with pytest.raises(ValueError, match="more than one value"):
+        await pod._test_conditions(["jsonpath='{.spec.containers[*].name}'=pause"])
+
+
 def test_pod_wait_ready_sync(example_pod_spec):
     pod = SyncPod(example_pod_spec)
     pod.create()
