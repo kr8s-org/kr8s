@@ -434,6 +434,150 @@ async def test_certs_on_disk(kubeconfig_with_certs_on_disk, absolute):
         assert await anext(api.get("pods", namespace=kr8s.ALL))
 
 
+def write_split_kubeconfig(tmp_path, cluster, user, context_in="first"):
+    """Write a cluster and a user to two kubeconfig files in two directories."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    configs = {}
+    for d in (first, second):
+        d.mkdir()
+        configs[d.name] = {"apiVersion": "v1", "kind": "Config"}
+    configs["first"]["clusters"] = [{"name": "c", "cluster": cluster}]
+    configs["second"]["users"] = [{"name": "u", "user": user}]
+    configs[context_in]["contexts"] = [
+        {"name": "ctx", "context": {"cluster": "c", "user": "u"}}
+    ]
+    configs[context_in]["current-context"] = "ctx"
+    for d in (first, second):
+        (d / "config").write_text(yaml.safe_dump(configs[d.name]))
+    return first, second
+
+
+@pytest.mark.parametrize("decoys", [True, False])
+async def test_relative_paths_resolve_against_defining_file(
+    tmp_path, monkeypatch, decoys
+):
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid", "certificate-authority": "ca.crt"},
+        user={
+            "client-certificate": os.path.join("certs", "client.crt"),
+            "client-key": "client.key",
+        },
+    )
+    cwd = tmp_path / "cwd"
+    (cwd / "certs").mkdir(parents=True)
+    if decoys:
+        for name in ("ca.crt", os.path.join("certs", "client.crt"), "client.key"):
+            (cwd / name).write_text("decoy")
+    monkeypatch.chdir(cwd)
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert str(auth.server_ca_file) == str(first / "ca.crt")
+    assert str(auth.client_cert_file) == str(second / "certs" / "client.crt")
+    assert str(auth.client_key_file) == str(second / "client.key")
+
+
+async def test_relative_paths_use_first_definition(tmp_path):
+    user = {"client-certificate": "client.crt", "client-key": "client.key"}
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user=user,
+        context_in="second",
+    )
+    first_config = yaml.safe_load((first / "config").read_text())
+    first_config["users"] = [{"name": "u", "user": user}]
+    first_config["current-context"] = "ctx"
+    (first / "config").write_text(yaml.safe_dump(first_config))
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert str(auth.client_cert_file) == str(first / "client.crt")
+    assert str(auth.client_key_file) == str(first / "client.key")
+
+
+async def test_relative_paths_absolute_and_dict(tmp_path):
+    ca = str(tmp_path / "ca.crt")
+    auth = await KubeAuth(
+        kubeconfig={
+            "apiVersion": "v1",
+            "kind": "Config",
+            "clusters": [
+                {
+                    "name": "c",
+                    "cluster": {
+                        "server": "https://c.invalid",
+                        "certificate-authority": ca,
+                    },
+                }
+            ],
+            "users": [{"name": "u", "user": {"client-key": "client.key"}}],
+            "contexts": [{"name": "ctx", "context": {"cluster": "c", "user": "u"}}],
+            "current-context": "ctx",
+        }
+    )
+    assert auth.server_ca_file == ca
+    assert auth.client_key_file == "client.key"
+
+
+def write_token_command(path, token):
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        f"print(json.dumps({{'status': {{'token': {token!r}}}}}))\n"
+    )
+    path.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec commands are shebang scripts")
+async def test_exec_command_resolves_against_defining_file(tmp_path, monkeypatch):
+    command = os.path.join(".", "token")
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user={
+            "exec": {
+                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "command": command,
+            }
+        },
+    )
+    write_token_command(second / "token", "from-kubeconfig-dir")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    write_token_command(cwd / "token", "from-cwd")
+    monkeypatch.chdir(cwd)
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert auth.token == "from-kubeconfig-dir"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec commands are shebang scripts")
+async def test_exec_bare_command_uses_path(tmp_path, monkeypatch):
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user={
+            "exec": {
+                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "command": "kr8s-test-token",
+            }
+        },
+    )
+    write_token_command(second / "kr8s-test-token", "from-kubeconfig-dir")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    write_token_command(bin_dir / "kr8s-test-token", "from-path")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+
+    assert auth.token == "from-path"
+
+
 async def test_certs_not_encoded(kubeconfig_with_decoded_certs):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_decoded_certs)
     assert await anext(api.get("pods", namespace=kr8s.ALL))
