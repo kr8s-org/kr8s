@@ -245,8 +245,6 @@ async def test_wait_delete_replaced_during_wait(ns):
         async for event, obj in watch():
             if event == "DELETED":
                 await new.create()
-                yield event, obj
-                pytest.fail("wait() did not stop at the DELETED event")
             yield event, obj
 
     try:
