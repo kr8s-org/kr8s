@@ -721,10 +721,18 @@ class Api:
                 api["versions"], key=lambda x: x["groupVersion"]
             ):
                 version = api_version["groupVersion"]
-                async with self.call_api(
-                    method="GET", version="", base="/apis", url=version
-                ) as response:
-                    resource = response.json()
+                try:
+                    async with self.call_api(
+                        method="GET", version="", base="/apis", url=version
+                    ) as response:
+                        resource = response.json()
+                except ServerError as e:
+                    # 404: a new CRD's group is listed before it is served.
+                    # 503: an aggregated API's backend is not ready.
+                    if e.response is None or e.response.status_code not in (404, 503):
+                        raise
+                    logger.debug(f"Skipping unavailable API group {version}: {e}")
+                    continue
                 resources.extend(
                     [
                         {"version": version, **r}

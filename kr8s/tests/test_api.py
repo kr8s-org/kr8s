@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
@@ -20,7 +21,7 @@ from kr8s._constants import (
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
 from kr8s._exceptions import APITimeoutError, ExecError
-from kr8s.asyncio.objects import Pod, Service, Table
+from kr8s.asyncio.objects import Pod, Service, Table, new_class
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 
@@ -301,6 +302,110 @@ async def test_api_resources() -> None:
     assert deployment["version"] == "apps/v1"
     assert "get" in deployment["verbs"]
     assert "deploy" in deployment["shortNames"]
+
+
+def legacy_discovery(api):
+    """Make discovery ask for the per group version format, not aggregated discovery."""
+    call_api = api.call_api
+
+    def call_api_legacy(*args, **kwargs):
+        kwargs["headers"] = {**kwargs.get("headers", {}), "Accept": "application/json"}
+        return call_api(*args, **kwargs)
+
+    return patch.object(api, "call_api", call_api_legacy)
+
+
+async def test_api_resources_skips_unserved_group_version() -> None:
+    api = await kr8s.asyncio.api()
+    call_api = api.call_api
+
+    # /apis lists a group the server does not serve, as it does for a few
+    # seconds after a CustomResourceDefinition is created. The server's own
+    # 404 for that group version is what the discovery has to survive.
+    @asynccontextmanager
+    async def listing_an_unserved_group(**kwargs):
+        kwargs["headers"] = {**kwargs.get("headers", {}), "Accept": "application/json"}
+        async with call_api(**kwargs) as response:
+            if kwargs.get("base") == "/apis" and not kwargs.get("url"):
+                listing = response.json()
+                version = {"groupVersion": "unserved.kr8s.org/v1", "version": "v1"}
+                listing["groups"].append(
+                    {
+                        "name": "unserved.kr8s.org",
+                        "versions": [version],
+                        "preferredVersion": version,
+                    }
+                )
+                response = httpx.Response(200, json=listing)
+            yield response
+
+    with patch.object(api, "call_api", listing_an_unserved_group):
+        resources = await api.async_api_resources_uncached()
+
+    names = [r["name"] for r in resources]
+    assert "deployments" in names
+    assert not [r for r in resources if r["version"] == "unserved.kr8s.org/v1"]
+
+
+async def test_api_resources_skips_unavailable_aggregated_api() -> None:
+    api = await kr8s.asyncio.api()
+    group_version = "unavailable.kr8s.org/v1"
+    # An APIService whose Service does not exist: the aggregator lists its
+    # group in /apis and answers 503 for it, as for an extension API server
+    # that is still starting.
+    APIService = new_class(
+        "APIService.apiregistration.k8s.io/v1", namespaced=False, asyncio=True
+    )
+    service = await APIService(
+        {
+            "metadata": {"name": "v1.unavailable.kr8s.org"},
+            "spec": {
+                "group": "unavailable.kr8s.org",
+                "version": "v1",
+                "service": {"name": "absent", "namespace": "default"},
+                "insecureSkipTLSVerify": True,
+                "groupPriorityMinimum": 1000,
+                "versionPriority": 15,
+            },
+        }
+    )
+    await service.create()
+    try:
+        with anyio.fail_after(60):
+            while True:
+                try:
+                    async with api.call_api(
+                        method="GET", version="", base="/apis", url=group_version
+                    ):
+                        pass  # pragma: no cover
+                except kr8s.ServerError as e:
+                    if e.response is not None and e.response.status_code == 503:
+                        break
+                await anyio.sleep(0.5)  # pragma: no cover
+
+        with legacy_discovery(api):
+            resources = await api.async_api_resources_uncached()
+    finally:
+        await service.delete()
+
+    names = [r["name"] for r in resources]
+    assert "deployments" in names
+    assert not [r for r in resources if r["version"] == group_version]
+
+
+async def test_api_resources_raises_other_errors() -> None:
+    api = await kr8s.asyncio.api()
+    assert api._session
+    send = api._session.request
+
+    async def request(**kwargs) -> httpx.Response:
+        if kwargs["url"] == "/apis/apps/v1":
+            return httpx.Response(500, request=httpx.Request("GET", kwargs["url"]))
+        return await send(**kwargs)
+
+    with legacy_discovery(api), patch.object(api._session, "request", request):
+        with pytest.raises(kr8s.ServerError, match="500 Internal Server Error"):
+            await api.async_api_resources_uncached()
 
 
 async def test_ns(ns) -> None:
