@@ -811,6 +811,33 @@ async def test_pod_logs(example_pod_spec):
     await pod.delete()
 
 
+async def test_pod_logs_default_container(example_pod_spec):
+    example_pod_spec["spec"]["containers"] = [
+        {
+            "name": name,
+            "image": "ubuntu:latest",
+            "command": ["sh", "-c", f"echo {name}; sleep 3600"],
+        }
+        for name in ("first", "second")
+    ]
+    example_pod_spec["spec"]["terminationGracePeriodSeconds"] = 0
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    try:
+        with anyio.fail_after(120):
+            while not await pod.ready():
+                await anyio.sleep(0.1)
+            for name in ("first", "second"):
+                while not [line async for line in pod.logs(container=name)]:
+                    await anyio.sleep(0.1)  # pragma: no cover
+        assert [line async for line in pod.logs()] == ["first"]
+        assert [line async for line in pod.logs(container="second")] == ["second"]
+        unloaded = await Pod(pod.name, namespace=pod.namespace)
+        assert [line async for line in unloaded.logs()] == ["first"]
+    finally:
+        await pod.delete()
+
+
 async def test_pod_port_forward_context_manager(nginx_service):
     [nginx_pod, *_] = await nginx_service.ready_pods()
     async with nginx_pod.portforward(80, local_port=None) as port:
