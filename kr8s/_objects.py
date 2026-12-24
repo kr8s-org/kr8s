@@ -1816,6 +1816,8 @@ class Service(APIObject):
         remote_port: int,
         local_port: LocalPortType = "match",
         address: str | list[str] = "127.0.0.1",
+        *,
+        map_service_port: bool = False,
     ) -> AsyncPortForward:
         """Port forward a service.
 
@@ -1823,13 +1825,18 @@ class Service(APIObject):
 
         Args:
             remote_port:
-                The port on the Pod to forward to.
+                The port on the Pod to forward to, or the port of the Service if ``map_service_port`` is ``True``.
             local_port:
                 The local port to listen on. Defaults to ``"match"``, which will match the ``remote_port``.
                 Set to ``"auto"`` or ``None`` to find an available high port.
                 Set to an ``int`` to specify a specific port.
             address:
                 List of addresses or address to listen on. Defaults to ["127.0.0.1"], will listen only on 127.0.0.1.
+            map_service_port:
+                If ``True``, map ``remote_port`` from a port of the Service to its ``targetPort``
+                on the selected Pod, like ``kubectl port-forward svc/...``. Named target ports
+                are looked up in the Pod. Raises ``ValueError`` if the Service does not have this port.
+                Defaults to ``False``.
 
         Example:
             This can be used as a an async context manager or with explicit start/stop methods.
@@ -1849,12 +1856,25 @@ class Service(APIObject):
             >>> # Do something with port 8888
             >>> await pf.stop()
 
+            Forward to the ``targetPort`` of Service port 80:
+
+            >>> async with service.portforward(80, map_service_port=True) as port:
+            ...     print(f"Forwarding to port {port}")
+
         """
         if isinstance(address, str):
             address = [address]
         if self._asyncio:
-            return AsyncPortForward(self, remote_port, local_port, address)
-        return SyncPortForward(self, remote_port, local_port, address)
+            return AsyncPortForward(
+                self,
+                remote_port,
+                local_port,
+                address,
+                map_service_port=map_service_port,
+            )
+        return SyncPortForward(
+            self, remote_port, local_port, address, map_service_port=map_service_port
+        )
 
 
 ## apps/v1 objects

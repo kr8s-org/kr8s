@@ -52,6 +52,10 @@ class PortForward:
             Set to an ``int`` to specify a specific port.
         address:
             List of addresses or address to listen on. Defaults to ["127.0.0.1"], will listen only on 127.0.0.1.
+        map_service_port:
+            Only for a :class:`kr8s.objects.Service`. If ``True``, ``remote_port`` is a port of the Service
+            and is mapped to its ``targetPort`` on the selected Pod, like ``kubectl port-forward svc/...``.
+            Defaults to ``False``, where ``remote_port`` is a port on the Pod.
 
     Example:
         This class can be used as a an async context manager or with explicit start/stop methods.
@@ -85,6 +89,8 @@ class PortForward:
         remote_port: int,
         local_port: LocalPortType = "match",
         address: list[str] | str = "127.0.0.1",
+        *,
+        map_service_port: bool = False,
     ) -> None:
         with suppress(ImportError):
             import sniffio
@@ -109,14 +115,19 @@ class PortForward:
         if isinstance(address, str):
             address = [address]
         self.address = address
-        from ._objects import Pod
+        from ._objects import Pod, Service
 
         if not isinstance(resource, Pod) and not hasattr(resource, "ready_pods"):
             raise ValueError(
                 "resource must be a Pod or a resource with a ready_pods method"
             )
+        self._target_port: int | str | None = None
+        if map_service_port:
+            if not isinstance(resource, Service):
+                raise ValueError("map_service_port can only be used with a Service")
+            self._target_port = self._map_service_port(resource, remote_port)
         self._resource = resource
-        self.pod = None
+        self.pod: APIObject | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: list[asyncio.Task] = []
         self._run_task = None
@@ -184,6 +195,11 @@ class PortForward:
         if self.local_port == 0:
             self.local_port = self._find_available_port()
 
+        if isinstance(self._target_port, str):
+            # Like kubectl, resolve a named target port before listening, so that it fails here.
+            self.pod = await self._select_pod()
+            self._pod_port(self.pod)
+
         for address in self.address:
             server = await asyncio.start_server(
                 self._sync_sockets, port=self.local_port, host=address
@@ -216,6 +232,40 @@ class PortForward:
                 pass
         raise RuntimeError("No ready pods found")
 
+    @staticmethod
+    def _map_service_port(service: APIObject, port: int) -> int | str:
+        """Return the target port of a Service port, as ``kubectl port-forward svc/...`` does.
+
+        A headless Service keeps the port and an omitted ``targetPort`` means the Service port.
+        A named ``targetPort`` is returned as a string, to look up in the Pod.
+        """
+        spec = service.raw.get("spec", {})
+        ports = spec.get("ports", [])
+        protocols = {p.get("protocol") for p in ports if p["port"] == port}
+        if "UDP" in protocols and "TCP" not in protocols:
+            raise ValueError(f"UDP protocol is not supported for {port}")
+        for service_port in ports:
+            if service_port["port"] == port:
+                if spec.get("clusterIP") == "None":
+                    return port
+                return service_port.get("targetPort") or port
+        raise ValueError(f"Service {service.name} does not have a service port {port}")
+
+    def _pod_port(self, pod: APIObject) -> int:
+        """Return the port on the Pod to forward to, looking up a named target port."""
+        if self._target_port is None:
+            return self.remote_port
+        if isinstance(self._target_port, int):
+            return self._target_port
+        for key in ("containers", "initContainers"):
+            for container in pod.raw["spec"].get(key, []):
+                for container_port in container.get("ports", []):
+                    if container_port.get("name") == self._target_port:
+                        return container_port["containerPort"]
+        raise ValueError(
+            f"Pod {pod.name} does not have a named port {self._target_port}"
+        )
+
     @asynccontextmanager
     async def _connect_websocket(self):
         """Connect to the Kubernetes portforward websocket."""
@@ -223,6 +273,11 @@ class PortForward:
         while True:
             if not self.pod:
                 self.pod = await self._select_pod()
+            try:
+                port = self._pod_port(self.pod)
+            except ValueError:
+                self.pod = None
+                raise
             try:
                 assert self.pod.api
                 async with self.pod.api.open_websocket(
@@ -232,7 +287,7 @@ class PortForward:
                     params={
                         "name": self.pod.name,
                         "namespace": self.pod.namespace,
-                        "ports": f"{self.remote_port}",
+                        "ports": f"{port}",
                         "_preload_content": "false",
                     },
                 ) as websocket:
