@@ -12,6 +12,7 @@ from unittest import mock
 
 import anyio
 import httpx
+import httpx_ws
 import pytest
 import yaml
 
@@ -809,6 +810,87 @@ async def test_pod_logs(example_pod_spec):
     log = "\n".join([line async for line in pod.logs(container="pause")])
     assert isinstance(log, str)
     await pod.delete()
+
+
+async def test_pod_logs_default_container(example_pod_spec):
+    example_pod_spec["spec"]["containers"] = [
+        {
+            "name": name,
+            "image": "ubuntu:latest",
+            "command": ["sh", "-c", f"echo {name}; sleep 3600"],
+        }
+        for name in ("first", "second")
+    ]
+    example_pod_spec["spec"]["terminationGracePeriodSeconds"] = 0
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    try:
+        with anyio.fail_after(120):
+            while not await pod.ready():
+                await anyio.sleep(0.1)
+            for name in ("first", "second"):
+                while not [line async for line in pod.logs(container=name)]:
+                    await anyio.sleep(0.1)  # pragma: no cover
+        assert [line async for line in pod.logs()] == ["first"]
+        assert [line async for line in pod.logs(container="second")] == ["second"]
+        unloaded = await Pod(pod.name, namespace=pod.namespace)
+        assert [line async for line in unloaded.logs()] == ["first"]
+    finally:
+        await pod.delete()
+
+
+@pytest.fixture
+async def annotated_pod(example_pod_spec, request):
+    example_pod_spec["metadata"]["annotations"] = {
+        "kubectl.kubernetes.io/default-container": request.param
+    }
+    example_pod_spec["spec"]["containers"] = [
+        {
+            "name": name,
+            "image": "ubuntu:latest",
+            "command": ["sh", "-c", f"echo {name}; sleep 3600"],
+            "env": [{"name": "NAME", "value": name}],
+        }
+        for name in ("first", "second")
+    ]
+    example_pod_spec["spec"]["terminationGracePeriodSeconds"] = 0
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    try:
+        with anyio.fail_after(120):
+            while not await pod.ready():
+                await anyio.sleep(0.1)
+            for name in ("first", "second"):
+                while not [line async for line in pod.logs(container=name)]:
+                    await anyio.sleep(0.1)  # pragma: no cover
+        yield pod
+    finally:
+        await pod.delete()
+
+
+@pytest.mark.parametrize("annotated_pod", ["second"], indirect=True)
+async def test_pod_default_container_annotation(annotated_pod):
+    pod = annotated_pod
+    assert [line async for line in pod.logs()] == ["second"]
+    assert [line async for line in pod.logs(container="first")] == ["first"]
+    unloaded = await Pod(pod.name, namespace=pod.namespace)
+    assert [line async for line in unloaded.logs()] == ["second"]
+
+    ex = await pod.exec(["sh", "-c", "echo $NAME"])
+    assert ex.stdout == b"second\n"
+    ex = await pod.exec(["sh", "-c", "echo $NAME"], container="first")
+    assert ex.stdout == b"first\n"
+
+
+@pytest.mark.parametrize("annotated_pod", ["missing"], indirect=True)
+async def test_pod_default_container_annotation_missing(annotated_pod):
+    pod = annotated_pod
+    # kubectl logs warns and falls back to the first container,
+    # while kubectl exec fails.
+    with pytest.warns(UserWarning, match="Default container missing not found"):
+        assert [line async for line in pod.logs()] == ["first"]
+    with pytest.raises(httpx_ws.WebSocketUpgradeError):
+        await pod.exec(["true"])
 
 
 async def test_pod_port_forward_context_manager(nginx_service):
