@@ -35,6 +35,7 @@ from kr8s._data_utils import (
     dict_to_selector,
     dot_to_nested_dict,
     escape_rfc6901,
+    label_selector_to_selector,
     list_dict_unpack,
     xdict,
 )
@@ -1911,7 +1912,7 @@ class Deployment(APIObject):
             pod
             async for pod in self.api.async_get(
                 "pods",
-                label_selector=dict_to_selector(self.spec["selector"]["matchLabels"]),
+                label_selector=label_selector_to_selector(self.spec["selector"]),
                 namespace=self.namespace,
             )
         ]

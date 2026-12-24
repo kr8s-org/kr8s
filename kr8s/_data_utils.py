@@ -73,6 +73,40 @@ def dict_to_selector(selector_dict: dict) -> str:
     return ",".join(f"{k}={v}" for k, v in selector_dict.items())
 
 
+def label_selector_to_selector(label_selector: dict) -> str:
+    """Convert a Kubernetes LabelSelector to a label selector string.
+
+    Uses both ``matchLabels`` and ``matchExpressions``, like
+    ``metav1.LabelSelectorAsSelector`` in Kubernetes.
+
+    Args:
+        label_selector: A LabelSelector, e.g. a Deployment's ``spec.selector``.
+
+    Returns:
+        A Kubernetes label selector string.
+
+    Raises:
+        ValueError: If an expression has an unknown operator.
+    """
+    requirements = []
+    if label_selector.get("matchLabels"):
+        requirements.append(dict_to_selector(label_selector["matchLabels"]))
+    for expr in label_selector.get("matchExpressions") or []:
+        key, operator = expr["key"], expr["operator"]
+        values = ",".join(sorted(expr.get("values") or []))
+        if operator == "In":
+            requirements.append(f"{key} in ({values})")
+        elif operator == "NotIn":
+            requirements.append(f"{key} notin ({values})")
+        elif operator == "Exists":
+            requirements.append(key)
+        elif operator == "DoesNotExist":
+            requirements.append(f"!{key}")
+        else:
+            raise ValueError(f"{operator!r} is not a valid label selector operator")
+    return ",".join(requirements)
+
+
 def xdict(*in_dict, **kwargs):
     """Dictionary constructor that ignores None values.
 
