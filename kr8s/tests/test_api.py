@@ -304,6 +304,17 @@ async def test_api_resources() -> None:
     assert "deploy" in deployment["shortNames"]
 
 
+def legacy_discovery(api):
+    """Make discovery ask for the per group version format, not aggregated discovery."""
+    call_api = api.call_api
+
+    def call_api_legacy(*args, **kwargs):
+        kwargs["headers"] = {**kwargs.get("headers", {}), "Accept": "application/json"}
+        return call_api(*args, **kwargs)
+
+    return patch.object(api, "call_api", call_api_legacy)
+
+
 async def test_api_resources_skips_unserved_group_version() -> None:
     api = await kr8s.asyncio.api()
     call_api = api.call_api
@@ -313,6 +324,7 @@ async def test_api_resources_skips_unserved_group_version() -> None:
     # 404 for that group version is what the discovery has to survive.
     @asynccontextmanager
     async def listing_an_unserved_group(**kwargs):
+        kwargs["headers"] = {**kwargs.get("headers", {}), "Accept": "application/json"}
         async with call_api(**kwargs) as response:
             if kwargs.get("base") == "/apis" and not kwargs.get("url"):
                 listing = response.json()
@@ -371,7 +383,8 @@ async def test_api_resources_skips_unavailable_aggregated_api() -> None:
                         break
                 await anyio.sleep(0.5)  # pragma: no cover
 
-        resources = await api.async_api_resources_uncached()
+        with legacy_discovery(api):
+            resources = await api.async_api_resources_uncached()
     finally:
         await service.delete()
 
@@ -382,6 +395,7 @@ async def test_api_resources_skips_unavailable_aggregated_api() -> None:
 
 async def test_api_resources_raises_other_errors() -> None:
     api = await kr8s.asyncio.api()
+    assert api._session
     send = api._session.request
 
     async def request(**kwargs) -> httpx.Response:
@@ -389,7 +403,7 @@ async def test_api_resources_raises_other_errors() -> None:
             return httpx.Response(500, request=httpx.Request("GET", kwargs["url"]))
         return await send(**kwargs)
 
-    with patch.object(api._session, "request", request):
+    with legacy_discovery(api), patch.object(api._session, "request", request):
         with pytest.raises(kr8s.ServerError, match="500 Internal Server Error"):
             await api.async_api_resources_uncached()
 
