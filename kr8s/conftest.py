@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from kr8s._api import Api
-from kr8s._testutils import set_env
+from kr8s._testutils import set_env, unset_env
 
 HERE = Path(__file__).parent.resolve()
 DEFAULT_LABELS = {"created-by": "kr8s-tests"}
@@ -213,6 +213,7 @@ def serviceaccount(k8s_cluster, k8s_token, ns):
     with (
         tempfile.TemporaryDirectory() as tempdir,
         set_env(KUBERNETES_SERVICE_HOST=host, KUBERNETES_SERVICE_PORT=port),
+        unset_env("POD_NAMESPACE"),
     ):
         tempdir = Path(tempdir)
         # Create ca.crt in tempdir from the certificate-authority-data in kubeconfig
