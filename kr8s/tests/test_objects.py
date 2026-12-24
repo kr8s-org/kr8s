@@ -224,6 +224,167 @@ async def test_pod_wait_multiple_conditions(example_pod_spec):
     await pod.delete()
 
 
+@pytest.mark.parametrize(
+    "condition, generation, status, met",
+    [
+        pytest.param(
+            "condition=ready",
+            None,
+            {"conditions": [{"type": "Ready", "status": "True"}]},
+            True,
+            id="type-case",
+        ),
+        pytest.param(
+            "condition=Ready=FALSE",
+            None,
+            {"conditions": [{"type": "Ready", "status": "False"}]},
+            True,
+            id="status-case",
+        ),
+        pytest.param(
+            "condition=Ready",
+            None,
+            {"conditions": [{"type": "Ready"}]},
+            False,
+            id="no-status",
+        ),
+        pytest.param(
+            "condition=Ready",
+            None,
+            {"conditions": [{"type": "Other", "status": "True"}]},
+            False,
+            id="no-type",
+        ),
+        pytest.param(
+            "condition=Ready",
+            2,
+            {"conditions": [{"type": "Ready", "status": "True"}]},
+            True,
+            id="no-observed",
+        ),
+        pytest.param(
+            "condition=Ready",
+            2,
+            {
+                "conditions": [
+                    {"type": "Ready", "status": "True", "observedGeneration": 1}
+                ]
+            },
+            False,
+            id="condition-stale",
+        ),
+        pytest.param(
+            "condition=Ready",
+            2,
+            {
+                "conditions": [
+                    {"type": "Ready", "status": "True", "observedGeneration": 2}
+                ]
+            },
+            True,
+            id="condition-current",
+        ),
+        pytest.param(
+            "condition=Ready",
+            2,
+            {
+                "observedGeneration": 1,
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+            False,
+            id="status-stale",
+        ),
+        pytest.param(
+            "condition=Ready",
+            2,
+            {
+                "observedGeneration": 2,
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+            True,
+            id="status-current",
+        ),
+        pytest.param(
+            "condition=Ready",
+            2,
+            {
+                "observedGeneration": 1,
+                "conditions": [
+                    {"type": "Ready", "status": "True", "observedGeneration": 2}
+                ],
+            },
+            True,
+            id="condition-wins",
+        ),
+        pytest.param(
+            "condition=Ready",
+            1,
+            {
+                "conditions": [
+                    {"type": "Ready", "status": "True", "observedGeneration": 2}
+                ]
+            },
+            True,
+            id="observed-ahead",
+        ),
+        pytest.param(
+            "condition=Ready",
+            2,
+            {
+                "observedGeneration": "1",
+                "conditions": [
+                    {"type": "Ready", "status": "True", "observedGeneration": 1.0}
+                ],
+            },
+            True,
+            id="observed-not-int",
+        ),
+        pytest.param(
+            "condition=Ready",
+            None,
+            {
+                "conditions": [
+                    {"type": "Ready", "status": "False"},
+                    {"type": "Ready", "status": "True"},
+                ]
+            },
+            False,
+            id="first-duplicate-decides",
+        ),
+        pytest.param(
+            "condition=Ready",
+            None,
+            {
+                "conditions": [
+                    {"type": "Ready"},
+                    {"type": "Ready", "status": "True"},
+                ]
+            },
+            True,
+            id="skip-no-status",
+        ),
+        pytest.param(
+            "condition=Ready",
+            None,
+            {
+                "conditions": [
+                    {"type": "Ready", "status": True},
+                    {"type": "Ready", "status": "True"},
+                ]
+            },
+            True,
+            id="skip-non-str-status",
+        ),
+    ],
+)
+async def test_wait_condition_matches_kubectl(condition, generation, status, met):
+    metadata = {"name": "foo"}
+    if generation is not None:
+        metadata["generation"] = generation
+    pod = Pod({"metadata": metadata, "status": status})
+    assert await pod._test_conditions([condition]) is met
+
+
 def test_pod_wait_ready_sync(example_pod_spec):
     pod = SyncPod(example_pod_spec)
     pod.create()

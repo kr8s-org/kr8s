@@ -578,6 +578,38 @@ class APIObject:
         async for event, obj in self.async_watch():
             yield event, obj
 
+    def _condition_met(self, field: str, value: str) -> bool:
+        """Test one status condition the way ``kubectl wait --for=condition`` does.
+
+        Type and status match without case. A condition written for an older
+        generation of the object is not met.
+        """
+
+        def as_int(v):
+            # kubectl reads these with NestedInt64, which treats a non-integer as absent.
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+        for condition in _conditions_of(self.raw):
+            type_, status = condition.get("type"), condition.get("status")
+            if not isinstance(type_, str) or type_.casefold() != field.casefold():
+                continue
+            if not isinstance(status, str):
+                continue
+            generation = as_int((self.raw.get("metadata") or {}).get("generation"))
+            observed_generation = as_int(condition.get("observedGeneration"))
+            if observed_generation is None:
+                observed_generation = as_int(
+                    (self.raw.get("status") or {}).get("observedGeneration")
+                )
+            if (
+                generation is not None
+                and observed_generation is not None
+                and observed_generation < generation
+            ):
+                return False
+            return status.casefold() == value.casefold()
+        return False
+
     async def _test_conditions(
         self, conditions: list, mode: Literal["any", "all"] = "any"
     ) -> bool:
@@ -600,12 +632,7 @@ class APIObject:
                 else:
                     field = condition
                     value = str(True)
-                if value == "true" or value == "false":
-                    value = value.title()
-                status_conditions = list_dict_unpack(
-                    _conditions_of(self.raw), "type", "status"
-                )
-                results.append(status_conditions.get(field, None) == value)
+                results.append(self._condition_met(field, value))
             elif condition == "delete":
                 results.append(not await self.async_exists())
             elif condition.startswith("jsonpath"):
