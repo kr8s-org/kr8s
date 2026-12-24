@@ -112,6 +112,28 @@ async def example_deployment_spec(ns, pause_image):
 
 
 @pytest.fixture
+async def example_job_spec(ns, pause_image):
+    name = "example-" + uuid.uuid4().hex[:10]
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": name,
+            "namespace": ns,
+            "labels": {"hello": "world", **DEFAULT_LABELS},
+        },
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [{"name": "pause", "image": pause_image}],
+                    "restartPolicy": "Never",
+                }
+            }
+        },
+    }
+
+
+@pytest.fixture
 async def example_crd_spec():
     spec = {
         "apiVersion": "apiextensions.k8s.io/v1",

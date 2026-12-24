@@ -380,14 +380,19 @@ class APIObject:
 
     async def delete(
         self,
-        propagation_policy: str | None = None,
+        propagation_policy: str | None = "Background",
         grace_period: int | None = None,
         force: bool = False,
     ) -> None:
         """Delete this object from Kubernetes.
 
         Args:
-            propagation_policy: The deletion propagation policy.
+            propagation_policy: The deletion propagation policy. One of
+                ``"Background"`` (the default, as in ``kubectl delete``),
+                ``"Foreground"`` or ``"Orphan"``. Set to ``None`` to send no
+                policy: the object's own finalizers, then the server's default
+                for the resource, apply. The server default is ``"Orphan"``
+                for batch/v1 Jobs and v1 ReplicationControllers.
             grace_period: The grace period for deletion.
             force: Force deletion. (Setting to ``True`` is equivelaent to setting grace_period to 0)
         """
@@ -399,7 +404,7 @@ class APIObject:
 
     async def async_delete(
         self,
-        propagation_policy: str | None = None,
+        propagation_policy: str | None = "Background",
         grace_period: int | None = None,
         force: bool = False,
     ) -> None:
@@ -968,7 +973,7 @@ class APIObjectSyncMixin(APIObject):
 
     def delete(  # type: ignore[override]
         self,
-        propagation_policy: str | None = None,
+        propagation_policy: str | None = "Background",
         grace_period: int | None = None,
         force: bool = False,
     ) -> None:
