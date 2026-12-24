@@ -53,6 +53,7 @@ from kr8s.objects import (
     object_from_spec as sync_object_from_spec,
 )
 from kr8s.objects import objects_from_files as sync_objects_from_files
+from kr8s.portforward import PortForward as SyncPortForward
 
 DEFAULT_TIMEOUT = httpx.Timeout(30)
 CURRENT_DIR = pathlib.Path(__file__).parent
@@ -941,6 +942,24 @@ async def test_service_port_forward_start_stop(nginx_service):
     assert pf._bg_task is None
 
 
+def test_service_port_forward_start_stop_sync(nginx_service):
+    nginx_service = SyncService.get(
+        nginx_service.name, namespace=nginx_service.namespace
+    )
+    pf = nginx_service.portforward(80, local_port=None)
+    port = pf.start()
+    try:
+        with httpx.Client(timeout=DEFAULT_TIMEOUT) as session:
+            resp = session.get(f"http://localhost:{port}/")
+            assert resp.status_code == 200
+    finally:
+        pf.stop()
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=5)
+    pf.stop()
+    assert pf._bg_task is None
+
+
 async def test_unsupported_port_forward():
     pv = await PersistentVolume({"metadata": {"name": "foo"}})
     with pytest.raises(AttributeError):
@@ -1226,6 +1245,17 @@ async def test_port_forward_cancelled_start_stops_background_task():
             tg.cancel_scope.cancel()
         await asyncio.wait(tasks)
     assert tasks[0].cancelled()
+    assert pf._bg_task is None
+
+
+def test_port_forward_sync_start_raises_bind_error():
+    pod = SyncPod({"metadata": {"name": "nonexistent"}})
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        pf = SyncPortForward(pod, 80, local_port=holder.getsockname()[1])
+        with pytest.raises(OSError):
+            pf.start()
     assert pf._bg_task is None
 
 

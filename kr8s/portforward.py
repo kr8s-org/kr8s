@@ -9,9 +9,6 @@ This module provides a class for managing a port forward connection to a Kuberne
 # ruff: noqa: D102, D105
 from __future__ import annotations
 
-import threading
-import time
-
 from ._async_utils import as_sync_func
 from ._portforward import LocalPortType
 from ._portforward import PortForward as _PortForward
@@ -20,8 +17,6 @@ __all__ = ["PortForward", "LocalPortType"]
 
 
 class PortForward(_PortForward):
-    _bg_thread = None
-
     def __enter__(self, *args, **kwargs):
         return as_sync_func(self.__aenter__)(*args, **kwargs)
 
@@ -31,14 +26,17 @@ class PortForward(_PortForward):
     def run_forever(self):
         return as_sync_func(self.async_run_forever)()  # type: ignore
 
-    def start(self):
-        """Start a background thread with the port forward running."""
-        self._bg_thread = threading.Thread(target=self.run_forever, daemon=True)
-        self._bg_thread.start()
+    def start(self) -> int:  # type: ignore[override]
+        """Start a background task with the port forward running.
+
+        Returns:
+            The local port the port forward listens on.
+
+        Raises:
+            OSError: If a local address cannot be bound.
+        """
+        return as_sync_func(self.async_start)()
 
     def stop(self):
-        """Stop the background thread."""
-        for server in self.servers:
-            while server is None:
-                time.sleep(0.1)
-            server.close()
+        """Stop the background task."""
+        return as_sync_func(self.async_stop)()
