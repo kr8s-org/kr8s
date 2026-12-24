@@ -68,7 +68,7 @@ print(pod.annotations)
 
 ## Methods
 
-Objects also have helper methods like {py:func}`.patch() <kr8s.objects.APIObject.patch()>`, {py:func}`.exists() <kr8s.objects.APIObject.exists()>`, {py:func}`.refresh() <kr8s.objects.APIObject.refresh()>` and {py:func}`.delete() <kr8s.objects.APIObject.delete()>` for interacting with Kubernetes resources.
+Objects also have helper methods like {py:func}`.patch() <kr8s.objects.APIObject.patch()>`, {py:func}`.replace() <kr8s.objects.APIObject.replace()>`, {py:func}`.exists() <kr8s.objects.APIObject.exists()>`, {py:func}`.refresh() <kr8s.objects.APIObject.refresh()>` and {py:func}`.delete() <kr8s.objects.APIObject.delete()>` for interacting with Kubernetes resources.
 
 `````{tab-set}
 
@@ -77,6 +77,10 @@ Objects also have helper methods like {py:func}`.patch() <kr8s.objects.APIObject
 ```python
 # Patch the Pod
 pod.patch({"metadata": {"labels": {"foo": "bar"}}})
+
+# Replace the Pod with the contents of pod.raw (keys missing from it are removed)
+pod.raw["metadata"]["labels"] = {"fizz": "buzz"}
+pod.replace()
 
 # Check the Pod exists
 pod.exists()
@@ -95,6 +99,10 @@ pod.delete()
 ```python
 # Patch the Pod
 await pod.patch({"metadata": {"labels": {"foo": "bar"}}})
+
+# Replace the Pod with the contents of pod.raw (keys missing from it are removed)
+pod.raw["metadata"]["labels"] = {"fizz": "buzz"}
+await pod.replace()
 
 # Check the Pod exists
 await pod.exists()

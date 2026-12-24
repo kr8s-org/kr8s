@@ -485,6 +485,62 @@ class APIObject:
                 ) from e
             raise e
 
+    async def replace(self, *, subresource=None) -> None:
+        """Replace this object in Kubernetes with an HTTP PUT of ``raw``.
+
+        Unlike :meth:`patch`, keys that are absent from ``raw`` are removed
+        from the object in Kubernetes.
+
+        If ``raw`` has a ``metadata.resourceVersion``, Kubernetes rejects the
+        replace with a 409 Conflict when the object has changed since that
+        version. If it has none, the current version is fetched first and the
+        replace overwrites the object, as ``kubectl replace`` does. Some kinds,
+        such as Lease, are created when they do not exist.
+
+        Args:
+            subresource: The subresource to replace, for example ``"status"``.
+        """
+        await self.async_replace(subresource=subresource)
+
+    async def async_replace(self, *, subresource=None) -> None:
+        """Replace this object in Kubernetes."""
+        url = f"{self.endpoint}/{self.name}"
+        if subresource:
+            url = f"{url}/{subresource}"
+        body = dict(self.raw)
+        assert self.api
+        if not self.raw.get("metadata", {}).get("resourceVersion"):
+            try:
+                async with self.api.call_api(
+                    "GET",
+                    version=self.version,
+                    url=url,
+                    namespace=self.namespace,
+                ) as resp:
+                    body["metadata"] = {
+                        **self.raw["metadata"],
+                        "resourceVersion": resp.json()["metadata"]["resourceVersion"],
+                    }
+            except ServerError:
+                # Send the PUT anyway, as kubectl does: some kinds, such as
+                # Lease, create a missing object on a PUT.
+                pass
+        try:
+            async with self.api.call_api(
+                "PUT",
+                version=self.version,
+                url=url,
+                namespace=self.namespace,
+                content=json.dumps(body),
+            ) as resp:
+                self.raw = resp.json()
+        except ServerError as e:
+            if e.response and e.response.status_code == 404:
+                raise NotFoundError(
+                    f"Object {self.name} does not exist in {self.namespace}"
+                ) from e
+            raise e
+
     async def scale(self, replicas: int | None = None) -> None:
         """Scale this object in Kubernetes."""
         return await self.async_scale(replicas=replicas)
@@ -983,6 +1039,9 @@ class APIObjectSyncMixin(APIObject):
 
     def patch(self, patch, *, subresource=None, type=None) -> None:  # type: ignore[override]
         return as_sync_func(self.async_patch)(patch, subresource=subresource, type=type)
+
+    def replace(self, *, subresource=None) -> None:  # type: ignore[override]
+        return as_sync_func(self.async_replace)(subresource=subresource)
 
     def scale(self, replicas=None) -> None:  # type: ignore[override]
         return as_sync_func(self.async_scale)(replicas=replicas)

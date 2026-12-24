@@ -38,6 +38,7 @@ from kr8s.asyncio.objects import (
 )
 from kr8s.asyncio.portforward import PortForward
 from kr8s.objects import APIObject as SyncAPIObject
+from kr8s.objects import ConfigMap as SyncConfigMap
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 from kr8s.objects import (
@@ -612,6 +613,133 @@ async def test_patch_pod_json(example_pod_spec):
     )
     assert set(pod.labels) == {"patched"}
     await pod.delete()
+
+
+@pytest.fixture
+def example_config_map_spec(ns):
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "replace-test", "namespace": ns},
+        "data": {"original": "yes"},
+    }
+
+
+async def test_replace_removes_keys(example_config_map_spec):
+    cm = await ConfigMap(example_config_map_spec)
+    await cm.create()
+    try:
+        await cm.patch({"data": {"kept": "yes"}})
+        assert cm.raw["data"]["kept"] == "yes"
+        old_version = cm.metadata.resourceVersion
+        cm.raw["data"] = {"replaced": "yes"}
+        await cm.replace()
+        assert set(cm.raw["data"]) == {"replaced"}
+        assert cm.metadata.resourceVersion != old_version
+        await cm.refresh()
+        assert set(cm.raw["data"]) == {"replaced"}
+    finally:
+        await cm.delete()
+
+
+async def test_replace_stale_resource_version(example_config_map_spec):
+    cm = await ConfigMap(example_config_map_spec)
+    await cm.create()
+    try:
+        stale = await ConfigMap.get(cm.name, namespace=cm.namespace)
+        await cm.patch({"data": {"changed": "yes"}})
+        stale.raw["data"] = {"stale": "yes"}
+        with pytest.raises(kr8s.ServerError) as exc_info:
+            await stale.replace()
+        assert exc_info.value.response.status_code == 409
+        await cm.refresh()
+        assert "stale" not in cm.raw["data"]
+    finally:
+        await cm.delete()
+
+
+async def test_replace_fills_missing_resource_version(ns):
+    # A Lease refuses an update without a resourceVersion.
+    Lease = new_class("Lease", "coordination.k8s.io/v1", namespaced=True)
+    spec = {
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": "replace-test", "namespace": ns},
+        "spec": {"holderIdentity": "first"},
+    }
+    lease = await Lease(copy.deepcopy(spec))
+    await lease.create()
+    try:
+        await lease.patch({"spec": {"holderIdentity": "second"}})
+        spec["spec"] = {"holderIdentity": "replaced"}
+        fresh = await Lease(spec)
+        await fresh.replace()
+        assert fresh.raw["spec"] == {"holderIdentity": "replaced"}
+        assert "resourceVersion" not in spec["metadata"]
+    finally:
+        await lease.delete()
+
+
+async def test_replace_not_found(example_config_map_spec):
+    cm = await ConfigMap(example_config_map_spec)
+    with pytest.raises(NotFoundError):
+        await cm.replace()
+
+
+async def test_replace_creates_lease(ns):
+    # A Lease, unlike a ConfigMap, is created by a PUT when it does not exist.
+    Lease = new_class("Lease", "coordination.k8s.io/v1", namespaced=True)
+    lease = await Lease(
+        {
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": "replace-create", "namespace": ns},
+            "spec": {"holderIdentity": "created"},
+        }
+    )
+    await lease.replace()
+    try:
+        assert await lease.exists()
+        assert lease.raw["spec"]["holderIdentity"] == "created"
+    finally:
+        await lease.delete()
+
+
+async def test_replace_status_subresource(example_service_spec):
+    service = await Service(example_service_spec)
+    await service.create()
+    try:
+        service.raw["spec"]["selector"] = {"app": "Replaced"}
+        del service.raw["metadata"]["resourceVersion"]
+        service.raw["status"] = {
+            "conditions": [
+                {
+                    "type": "Replaced",
+                    "status": "True",
+                    "reason": "Test",
+                    "message": "",
+                    "lastTransitionTime": "2024-01-01T00:00:00Z",
+                }
+            ]
+        }
+        await service.replace(subresource="status")
+        assert service.raw["status"]["conditions"][0]["type"] == "Replaced"
+        assert service.raw["spec"]["selector"] == {"app": "MyApp"}
+    finally:
+        await service.delete()
+
+
+def test_replace_sync(example_config_map_spec):
+    cm = SyncConfigMap(example_config_map_spec)
+    cm.create()
+    try:
+        cm.patch({"data": {"kept": "yes"}})
+        cm.raw["data"] = {"replaced": "yes"}
+        cm.replace()
+        cm.refresh()
+        assert set(cm.raw["data"]) == {"replaced"}
+    finally:
+        cm.delete()
 
 
 async def test_all_v1_objects_represented():
