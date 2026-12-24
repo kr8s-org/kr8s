@@ -13,7 +13,7 @@ import yaml
 
 import kr8s
 from kr8s._async_utils import anext
-from kr8s._auth import KubeAuth
+from kr8s._auth import TOKEN_FILE_RELOAD_INTERVAL, KubeAuth
 from kr8s._config import KubeConfig
 from kr8s._testutils import set_env, unset_env
 
@@ -341,6 +341,52 @@ async def test_service_account(serviceaccount, k8s_token):
     (serviceaccount / "token").write_text(k8s_token)
 
 
+async def test_service_account_token_file_reload(
+    k8s_cluster, serviceaccount, k8s_token
+):
+    api = await kr8s.asyncio.api(
+        serviceaccount=serviceaccount, kubeconfig="/no/file/here"
+    )
+    token_file = Path(serviceaccount) / "token"
+
+    async def sent_token():
+        async with api.call_api("GET", version="", base="/version") as response:
+            return response.request.headers["Authorization"]
+
+    assert await sent_token() == f"Bearer {k8s_token}"
+
+    # As in client-go, a header the caller sets wins
+    async with api.call_api(
+        "GET",
+        version="",
+        base="/version",
+        headers={"Authorization": "Bearer from-caller"},
+        raise_for_status=False,
+    ) as response:
+        assert response.request.headers["Authorization"] == "Bearer from-caller"
+
+    # The kubelet rotates the token, the old one stays valid
+    new_token = k8s_cluster.kubectl("create", "token", "pytest")
+    assert new_token != k8s_token
+    token_file.write_text(f"{new_token}\n")
+
+    # Within the interval the file is not read again
+    assert await sent_token() == f"Bearer {k8s_token}"
+
+    # After the interval the next request sends the new token
+    api.auth._token_read_at -= TOKEN_FILE_RELOAD_INTERVAL
+    assert await sent_token() == f"Bearer {new_token}"
+    assert api.auth.token == new_token
+
+    # If the file is empty or cannot be read, keep the last token
+    token_file.write_text("")
+    api.auth._token_read_at -= TOKEN_FILE_RELOAD_INTERVAL
+    assert await sent_token() == f"Bearer {new_token}"
+    token_file.unlink()
+    api.auth._token_read_at -= TOKEN_FILE_RELOAD_INTERVAL
+    assert await sent_token() == f"Bearer {new_token}"
+
+
 async def test_service_account_dns_fallback_no_env_vars(serviceaccount, k8s_token):
     """When KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are not set,
     _load_service_account should fall back to kubernetes.default.svc:443."""
@@ -416,6 +462,15 @@ async def test_token(kubeconfig_with_token):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_token)
     assert await api.whoami() == "system:serviceaccount:default:pytest"
     assert await anext(api.get("pods", namespace=kr8s.ALL))
+
+
+async def test_token_set_by_auth_flow(kubeconfig_with_token):
+    # A fixed header on the session would win over the auth flow, and a token
+    # file would then never be read again.
+    api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_token)
+    assert await api.whoami() == "system:serviceaccount:default:pytest"
+    assert api._session
+    assert "Authorization" not in api._session.headers
 
 
 async def test_tls_skip_verify(kubeconfig_with_tls_skip_verify):

@@ -7,9 +7,12 @@ import logging
 import os
 import pathlib
 import ssl
+import time
+from collections.abc import AsyncGenerator
 from typing import Optional, Union
 
 import anyio
+import httpx
 
 from ._async_utils import NamedTemporaryFile, check_output
 from ._config import KubeConfigSet
@@ -17,8 +20,19 @@ from ._types import PathType
 
 logger = logging.getLogger(__name__)
 
+# Like client-go, read a service account token file again about once a minute,
+# so a token the kubelet rotated is used before the old one expires. Unlike
+# client-go, a failed read also waits for the next interval, so a missing file
+# does not log on every request.
+TOKEN_FILE_RELOAD_INTERVAL = 60
 
-class KubeAuth:
+
+async def _read_token_file(path: str) -> str:
+    async with await anyio.open_file(path) as f:
+        return (await f.read()).strip()
+
+
+class KubeAuth(httpx.Auth):
     """Load kubernetes auth from kubeconfig, service account, or url."""
 
     def __init__(
@@ -34,6 +48,8 @@ class KubeAuth:
         self.client_key_file: Optional[PathType] = None
         self.server_ca_file: Optional[PathType] = None
         self.token: Optional[str] = None
+        self._token_file: Optional[str] = None
+        self._token_read_at: float = 0.0
         self._namespace: Optional[str] = namespace
         self.active_context: str = ""
         self.kubeconfig: KubeConfigSet
@@ -73,6 +89,7 @@ class KubeAuth:
         logger.debug("Reloading credentials")
         async with self.__auth_lock:
             self.server = ""
+            self._token_file = None
             if self._url:
                 logger.debug("URL specified manually")
                 if self._kubeconfig_path_or_dict is not False:
@@ -109,6 +126,32 @@ class KubeAuth:
             if self.server_ca_file:
                 sslcontext.load_verify_locations(cafile=self.server_ca_file)
             return sslcontext
+
+    async def async_auth_flow(
+        self, request: httpx.Request
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        """Set the bearer token on each request, reading a token file again when due."""
+        if (
+            self._token_file
+            and time.monotonic() - self._token_read_at >= TOKEN_FILE_RELOAD_INTERVAL
+        ):
+            self._token_read_at = time.monotonic()
+            try:
+                token = await _read_token_file(self._token_file)
+            except OSError as e:
+                logger.warning(f"Unable to read token file, using last token: {e}")
+            else:
+                if not token:
+                    logger.warning(
+                        f"Read empty token from {self._token_file}, using last token"
+                    )
+                elif token != self.token:
+                    logger.debug("Found new token")
+                    self.token = token
+        # As in client-go, a header the caller set wins.
+        if self.token and "Authorization" not in request.headers:
+            request.headers["Authorization"] = f"Bearer {self.token}"
+        yield request
 
     @property
     def namespace(self) -> str:
@@ -279,13 +322,13 @@ class KubeAuth:
             os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc"),
             os.environ.get("KUBERNETES_SERVICE_PORT", "443"),
         )
-        async with await anyio.open_file(
-            os.path.join(self._serviceaccount, "token")
-        ) as f:
-            old_token = self.token
-            self.token = await f.read()
-            if old_token != self.token:
-                logger.debug("Found new token")
+        token_file = os.path.join(self._serviceaccount, "token")
+        old_token = self.token
+        self.token = await _read_token_file(token_file)
+        if old_token != self.token:
+            logger.debug("Found new token")
+        self._token_file = token_file
+        self._token_read_at = time.monotonic()
         self.server_ca_file = os.path.join(self._serviceaccount, "ca.crt")
         # Skip the namespace getter to check if the value is still the default
         if self._namespace is None:
