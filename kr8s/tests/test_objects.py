@@ -1160,7 +1160,53 @@ async def test_pod_exec_not_ready(ns):
     try:
         assert not await pod.ready()
         await pod.exec(["date"])
-        assert await pod.ready()
+        assert pod.status.phase == "Running"
+    finally:
+        await pod.delete()
+
+
+async def test_pod_exec_running_not_ready(ns):
+    pod = await Pod.gen(
+        name="not-ready", namespace=ns, image="ubuntu:latest", command=["sleep", "3600"]
+    )
+    pod.spec.containers[0].readinessProbe = {
+        "exec": {"command": ["false"]},
+        "periodSeconds": 1,
+    }
+    await pod.create()
+    try:
+        with anyio.fail_after(60):
+            ex = await pod.exec(["date"])
+        assert ex.returncode == 0
+        assert not await pod.ready()
+    finally:
+        await pod.delete()
+
+
+async def test_pod_exec_completed(ns):
+    pod = await Pod.gen(
+        name="completed",
+        namespace=ns,
+        image="ubuntu:latest",
+        command=["true"],
+        restart="Never",
+    )
+    await pod.create()
+    try:
+        await pod.wait("jsonpath='{.status.phase}'=Succeeded", timeout=60)
+        with anyio.fail_after(10), pytest.raises(ExecError, match="Succeeded"):
+            await pod.exec(["date"])
+    finally:
+        await pod.delete()
+
+
+async def test_pod_exec_pending_timeout(ns):
+    pod = await Pod.gen(name="pending", namespace=ns, image="ubuntu:latest")
+    pod.spec.nodeSelector = {"kr8s.org/no-such-node": "true"}
+    await pod.create()
+    try:
+        with anyio.fail_after(10), pytest.raises(TimeoutError):
+            await pod.exec(["date"], timeout=1)
     finally:
         await pod.delete()
 
