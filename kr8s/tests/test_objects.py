@@ -222,6 +222,55 @@ async def test_wait_jsonpath_multiple_matches(example_pod_spec):
         await pod._test_conditions(["jsonpath='{.spec.containers[*].name}'=pause"])
 
 
+@pytest.mark.parametrize(
+    "value,expected,unexpected",
+    [
+        (True, "true", "True"),
+        (False, "false", "False"),
+        (None, "<nil>", "None"),
+        (3, "3", "3.0"),
+        (3.0, "3", "3.0"),
+        (1.5, "1.5", "1.50"),
+        (100000.0, "100000", "1e+05"),
+        (1e6, "1e+06", "1000000.0"),
+        (123456789.0, "1.23456789e+08", "123456789.0"),
+        (2.5e-5, "2.5e-05", "2.5e-5"),
+        (0.0001, "0.0001", "1e-04"),
+        (" Running ", "Running", "Foo"),
+    ],
+)
+async def test_wait_jsonpath_formats_like_kubectl(
+    example_pod_spec, value, expected, unexpected
+):
+    pod = await Pod(example_pod_spec)
+    pod.raw["status"] = {"value": value}
+    assert await pod._test_conditions([f"jsonpath='{{.status.value}}'={expected}"])
+    assert await pod._test_conditions([f"jsonpath='{{.status.value}}'= {expected} "])
+    assert await pod._test_conditions([f"jsonpath='{{.status.value}}'='{expected}'"])
+    assert await pod._test_conditions([f"jsonpath='{{.status.value}}'=\"{expected}\""])
+    assert not await pod._test_conditions(
+        [f"jsonpath='{{.status.value}}'={unexpected}"]
+    )
+
+
+@pytest.mark.parametrize("value", [{"a": "b"}, ["a"]])
+async def test_wait_jsonpath_nested_value(example_pod_spec, value):
+    pod = await Pod(example_pod_spec)
+    pod.raw["status"] = {"value": value}
+    with pytest.raises(ValueError, match="nested object or list"):
+        await pod._test_conditions([f"jsonpath='{{.status.value}}'={value}"])
+
+
+async def test_wait_jsonpath_boolean(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    try:
+        await pod.wait("jsonpath='{.spec.enableServiceLinks}'=true", timeout=10)
+    finally:
+        await pod.delete()
+        await pod.wait("delete")
+
+
 def test_pod_wait_ready_sync(example_pod_spec):
     pod = SyncPod(example_pod_spec)
     pod.create()

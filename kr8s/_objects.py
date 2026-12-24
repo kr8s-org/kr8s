@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import decimal
 import json
 import pathlib
 import re
@@ -46,6 +47,37 @@ from kr8s.portforward import LocalPortType
 from kr8s.portforward import PortForward as SyncPortForward
 
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
+
+
+def _format_jsonpath_value(expression: str, value: Any) -> str:
+    """Format a JSON value the way ``kubectl wait --for=jsonpath`` does.
+
+    kubectl formats the value with Go's ``fmt.Sprintf("%v")``, so booleans
+    are ``true``/``false``, null is ``<nil>`` and floats use Go's shortest
+    ``%g`` form (``3``, ``1e+06``).
+
+    Raises:
+        ValueError: If the value is a map or a list, as kubectl does.
+    """
+    if isinstance(value, (dict, list)):
+        raise ValueError(
+            f"jsonpath expression '{expression}' leads to a nested object or list "
+            "which is not supported"
+        )
+    if value is None:
+        return "<nil>"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        shortest = decimal.Decimal(repr(value)).normalize()
+        precision = len(shortest.as_tuple().digits) - 1
+        exponent = shortest.adjusted()
+        # Go's %v switches to exponent form outside -4 <= exponent < 6: for
+        # the shortest precision, strconv uses eprec = 6 (not JavaScript's 21).
+        if -4 <= exponent < 6:
+            return f"{value:.{max(precision - exponent, 0)}f}"
+        return f"{value:.{precision}e}"
+    return str(value)
 
 
 class APIObject:
@@ -611,12 +643,16 @@ class APIObject:
                     )
                 expression = matches.group("expression")
                 condition = matches.group("condition")
-                values = [str(v) for v in jsonpath.findall(expression, self.raw)]
+                values = jsonpath.findall(expression, self.raw)
                 if len(values) > 1:
                     raise ValueError(
                         f"jsonpath expression '{expression}' matches more than one value: {values}"
                     )
-                results.append(values == [str(condition)])
+                results.append(
+                    bool(values)
+                    and _format_jsonpath_value(expression, values[0]).strip()
+                    == condition.strip("'\"").strip()
+                )
             else:
                 raise ValueError(f"Unknown condition type {condition}")
         if mode == "any":
