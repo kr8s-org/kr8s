@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
+import contextlib
+import copy
 import importlib
 import queue
 import sys
 import threading
+import uuid
 import warnings
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
@@ -484,6 +487,40 @@ async def test_dynamic_classes(kind, ensure_gc):
 async def test_get_dynamic_plurals(kind, ensure_gc):
     api = await kr8s.asyncio.api()
     assert isinstance([resource async for resource in api.get(kind)], list)
+
+
+async def test_get_reads_scope_of_guessed_kind(example_crd_spec):
+    from kr8s.asyncio.objects import CustomResourceDefinition, object_from_spec
+
+    api = await kr8s.asyncio.api()
+    group = f"guessed-get-{uuid.uuid4().hex[:8]}.example.com"
+    spec = copy.deepcopy(example_crd_spec)
+    spec["metadata"]["name"] = f"gizmoes.{group}"
+    spec["spec"]["group"] = group
+    spec["spec"]["scope"] = "Cluster"
+    spec["spec"]["names"] = {"plural": "gizmoes", "singular": "gizmo", "kind": "Gizmo"}
+    crd = await CustomResourceDefinition(spec)
+    await crd.create()
+    try:
+        guessed = object_from_spec(
+            {"apiVersion": f"{group}/v1", "kind": "Gizmo", "metadata": {"name": "a"}},
+            allow_unknown_type=True,
+        )
+        assert guessed.namespaced is True
+        assert guessed.plural == "gizmos"
+        # Discovery answers 404 for a moment after the CRD is created.
+        with anyio.fail_after(60):
+            while True:
+                with contextlib.suppress(ValueError, kr8s.ServerError):
+                    await api.async_lookup_kind(f"gizmoes.{group}")
+                    break
+                await anyio.sleep(0.1)  # pragma: no cover
+        assert [g async for g in api.get(f"gizmoes.{group}")] == []
+        async with api.async_get_kind(f"gizmoes.{group}") as (cls, _):
+            assert cls.namespaced is False
+            assert cls.endpoint == "gizmoes"
+    finally:
+        await crd.delete()
 
 
 async def test_two_pods(ns, pause_image):

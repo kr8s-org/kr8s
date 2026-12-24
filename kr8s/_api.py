@@ -429,7 +429,7 @@ class Api:
         **kwargs,
     ) -> AsyncGenerator[tuple[type[APIObject], httpx.Response]]:
         """Get a Kubernetes resource."""
-        from ._objects import get_class, new_class
+        from ._objects import _guessed_classes, get_class, new_class
 
         if not namespace:
             namespace = self.namespace
@@ -474,6 +474,15 @@ class Api:
                             )
                     else:
                         raise e
+                else:
+                    # A guess made before the kind was served must not hide it.
+                    if namespaced is not None and obj_cls in _guessed_classes:
+                        obj_cls = new_class(
+                            kind,
+                            namespaced=namespaced,
+                            asyncio=self._asyncio,
+                            plural=plural,
+                        )
         params = params or None
         async with self.call_api(
             method="GET",
