@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
@@ -398,6 +399,56 @@ async def test_api_timeout() -> None:
     api.timeout = 0.00001
     with pytest.raises(APITimeoutError):
         await api.version()
+
+
+async def test_get_retried_after_dropped_connection() -> None:
+    api = await kr8s.asyncio.api()
+    assert api._session
+    send = api._session.request
+    calls = 0
+
+    async def flaky_request(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadError("connection dropped")
+        return await send(**kwargs)
+
+    with patch.object(api._session, "request", flaky_request):
+        with patch("anyio.sleep", AsyncMock()):
+            assert "gitVersion" in await api.version()
+    assert calls == 2
+
+
+async def test_get_gives_up_after_retries() -> None:
+    api = await kr8s.asyncio.api()
+    dropped = AsyncMock(side_effect=httpx.ReadError("connection dropped"))
+    with patch.object(api._session, "request", dropped):
+        with patch("anyio.sleep", AsyncMock()):
+            with pytest.raises(httpx.ReadError):
+                await api.version()
+    assert dropped.await_count == 4
+
+
+async def test_post_not_retried_after_dropped_connection() -> None:
+    api = await kr8s.asyncio.api()
+    dropped = AsyncMock(side_effect=httpx.ReadError("connection dropped"))
+    with patch.object(api._session, "request", dropped):
+        with pytest.raises(httpx.ReadError):
+            async with api.call_api("POST", version="v1", url="namespaces"):
+                pass  # pragma: no cover
+    assert dropped.await_count == 1
+
+
+async def test_error_in_caller_block_not_retried() -> None:
+    api = await kr8s.asyncio.api()
+    assert api._session
+    send = AsyncMock(wraps=api._session.request)
+    with patch.object(api._session, "request", send):
+        with pytest.raises(httpx.ReadError):
+            async with api.call_api("GET", version="", base="/version"):
+                raise httpx.ReadError("raised in the caller's block")
+    assert send.await_count == 1
 
 
 async def test_lookup_kind():

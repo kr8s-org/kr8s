@@ -182,7 +182,9 @@ class Api:
             kwargs["extensions"] = {"sni_hostname": self.auth.tls_server_name}
         auth_attempts = 0
         ssl_attempts = 0
+        transport_attempts = 0
         while True:
+            yielded = False
             try:
                 if stream:
                     assert self._session
@@ -192,13 +194,23 @@ class Api:
                             # https://github.com/encode/httpx/discussions/1856#discussioncomment-1316674
                             await response.aread()
                             response.raise_for_status()
+                        yielded = True
                         yield response
                 else:
                     assert self._session
                     response = await self._session.request(**kwargs)
                     if raise_for_status:
                         response.raise_for_status()
+                    yielded = True
                     yield response
+            except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as e:
+                # Never retry after yielding: a second yield breaks the context manager.
+                if not yielded and method == "GET" and transport_attempts < 3:
+                    transport_attempts += 1
+                    logger.debug(f"{e!r} on GET {url}, retry {transport_attempts}")
+                    await anyio.sleep(0.5 * 2 ** (transport_attempts - 1))
+                    continue
+                raise
             except httpx.HTTPStatusError as e:
                 # If we get a 401 or 403 our credentials may have expired so we
                 # reauthenticate and try again a few times before giving up.
