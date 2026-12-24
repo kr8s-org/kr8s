@@ -38,7 +38,7 @@ from kr8s._data_utils import (
     list_dict_unpack,
     xdict,
 )
-from kr8s._exceptions import NotFoundError, ServerError
+from kr8s._exceptions import NotFoundError, ServerError, TaintNotFoundError
 from kr8s._exec import CompletedExec, Exec
 from kr8s._types import SpecType, SupportsKeysAndGetItem
 from kr8s.asyncio.portforward import PortForward as AsyncPortForward
@@ -46,6 +46,7 @@ from kr8s.portforward import LocalPortType
 from kr8s.portforward import PortForward as SyncPortForward
 
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
+TAINT_ATTEMPTS = 5
 
 
 class APIObject:
@@ -1107,6 +1108,37 @@ class Namespace(APIObject):
     namespaced = False
 
 
+def _edit_taints(
+    taints: list[dict],
+    key: str,
+    value: str | None,
+    effect: str,
+    overwrite: bool,
+) -> list[dict]:
+    """Return ``taints`` with one taint added or removed, as ``kubectl taint``."""
+    if effect.endswith("-"):
+        effect = effect[:-1]
+        kept = [
+            t for t in taints if not (t["key"] == key and effect in ("", t["effect"]))
+        ]
+        if len(kept) == len(taints):
+            raise TaintNotFoundError(
+                f"Unable to find taint with key: {key}"
+                + (f" and effect: {effect}" if effect else "")
+            )
+        return kept
+    taint = {"key": key, "effect": effect}
+    if value is not None:
+        taint["value"] = value
+    others = [t for t in taints if not (t["key"] == key and t["effect"] == effect)]
+    if len(others) < len(taints) and not overwrite:
+        raise ValueError(
+            f"Node already has a taint with key {key} and effect {effect}, "
+            "and overwrite is False"
+        )
+    return others + [taint]
+
+
 class Node(APIObject):
     """A Kubernetes Node."""
 
@@ -1143,25 +1175,66 @@ class Node(APIObject):
     async def async_uncordon(self) -> None:
         await self.async_patch({"spec": {"unschedulable": False}})
 
-    async def taint(self, key: str, value: str, *, effect: str) -> None:
-        """Taint a node."""
-        return await self.async_taint(key, value, effect=effect)
+    async def taint(
+        self,
+        key: str,
+        value: str | None = None,
+        *,
+        effect: str,
+        overwrite: bool = False,
+    ) -> None:
+        """Add or remove a taint on the node, as ``kubectl taint`` does.
 
-    async def async_taint(self, key: str, value: str, *, effect: str) -> None:
-        await self.async_refresh()
-        if effect.endswith("-"):
-            # Remove taint with key
-            effect = effect[:-1]
-            if all(taint["key"] != key for taint in self.taints):
-                raise NotFoundError(f"Unable to find taint with key: {key}")
+        Args:
+            key: The taint key.
+            value: The taint value. A taint does not need one.
+            effect: The taint effect, such as ``"NoSchedule"``. A trailing
+                ``-`` removes the taint with this key and effect instead,
+                and ``"-"`` alone removes every taint with this key.
+            overwrite: Replace the value of a taint with the same key and
+                effect, instead of raising ``ValueError``.
 
-            taints = [taint for taint in self.taints if taint["key"] != key]
-        else:
-            taints = list(self.taints) + [
-                {"key": key, "value": value, "effect": effect}
-            ]
+        Raises:
+            ValueError: If the node already has a taint with this key and
+                effect, and ``overwrite`` is ``False``.
+            TaintNotFoundError: If no taint matches the one to remove. It is
+                a subclass of ``NotFoundError``.
+            NotFoundError: If the node does not exist.
 
-        await self.async_patch({"spec": {"taints": taints}})
+        Example:
+            >>> node.taint("dedicated", "gpu", effect="NoSchedule")
+            >>> node.taint("dedicated", effect="NoSchedule-")
+        """
+        return await self.async_taint(key, value, effect=effect, overwrite=overwrite)
+
+    async def async_taint(
+        self,
+        key: str,
+        value: str | None = None,
+        *,
+        effect: str,
+        overwrite: bool = False,
+    ) -> None:
+        # The node lifecycle controller also writes the taints, so the patch
+        # carries the resourceVersion it was computed from, and a conflict
+        # makes us read the taints again.
+        for attempt in range(TAINT_ATTEMPTS):
+            await self.async_refresh()
+            taints = _edit_taints(
+                [dict(t) for t in self.taints], key, value, effect, overwrite
+            )
+            try:
+                await self.async_patch(
+                    {
+                        "metadata": {"resourceVersion": self.metadata.resourceVersion},
+                        "spec": {"taints": taints},
+                    }
+                )
+                return
+            except ServerError as e:
+                conflict = e.response is not None and e.response.status_code == 409
+                if not conflict or attempt == TAINT_ATTEMPTS - 1:
+                    raise
 
     @property
     def taints(self) -> Box:

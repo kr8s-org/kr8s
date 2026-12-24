@@ -189,8 +189,10 @@ class Node(APIObjectSyncMixin, _Node):
     def uncordon(self):
         return as_sync_func(self.async_uncordon)()
 
-    def taint(self, key, value, *, effect):
-        return as_sync_func(self.async_taint)(key, value, effect=effect)
+    def taint(self, key, value=None, *, effect, overwrite=False):
+        return as_sync_func(self.async_taint)(
+            key, value, effect=effect, overwrite=overwrite
+        )
 
 
 class PersistentVolume(APIObjectSyncMixin, _PersistentVolume):
