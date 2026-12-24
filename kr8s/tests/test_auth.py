@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import base64
+import json
 import os
 import ssl
 import sys
@@ -410,6 +411,113 @@ async def test_exec(kubeconfig_with_exec):
     await api.reauthenticate()
     assert api.auth.server
     assert api.auth.server_ca_file
+
+
+def _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info):
+    """Write a kubeconfig whose exec plugin records KUBERNETES_EXEC_INFO."""
+    script = tmp_path / "plugin.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "with open(sys.argv[1], 'w') as f:\n"
+        "    f.write(os.environ['KUBERNETES_EXEC_INFO'])\n"
+        "print(json.dumps({'apiVersion': 'client.authentication.k8s.io/v1',"
+        " 'kind': 'ExecCredential', 'status': {'token': 'abc'}}))\n"
+    )
+    exec_config = {
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "command": sys.executable,
+        "args": [str(script), str(tmp_path / "exec-info.json")],
+        "env": [{"name": "KUBERNETES_EXEC_INFO", "value": "overridden"}],
+    }
+    if provide_cluster_info:
+        exec_config["provideClusterInfo"] = True
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "v1",
+                "kind": "Config",
+                "current-context": "ctx",
+                "contexts": [{"name": "ctx", "context": {"cluster": "c", "user": "u"}}],
+                "clusters": [{"name": "c", "cluster": cluster}],
+                "users": [{"name": "u", "user": {"exec": exec_config}}],
+            }
+        )
+    )
+    return kubeconfig
+
+
+async def test_exec_info_without_cluster_info(tmp_path):
+    cluster = {"server": "https://exec-info.invalid:6443"}
+    kubeconfig = _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info=False)
+    auth = await KubeAuth(kubeconfig=kubeconfig)
+    assert auth.token == "abc"
+    assert json.loads((tmp_path / "exec-info.json").read_text()) == {
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "kind": "ExecCredential",
+        "spec": {"interactive": False},
+    }
+
+
+async def test_exec_info_with_cluster_info(tmp_path):
+    ca_data = base64.b64encode(b"not a real CA").decode()
+    cluster = {
+        "server": "https://exec-info.invalid:6443",
+        "tls-server-name": "kubernetes",
+        "insecure-skip-tls-verify": True,
+        "certificate-authority-data": ca_data,
+        "proxy-url": "http://proxy.invalid:3128",
+        "disable-compression": True,
+        "extensions": [
+            {"name": "other", "extension": {"ignored": True}},
+            {
+                "name": "client.authentication.k8s.io/exec",
+                "extension": {"audience": "06e3fbd18de8"},
+            },
+        ],
+    }
+    kubeconfig = _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info=True)
+    auth = await KubeAuth(kubeconfig=kubeconfig)
+    assert auth.token == "abc"
+    assert json.loads((tmp_path / "exec-info.json").read_text()) == {
+        "apiVersion": "client.authentication.k8s.io/v1",
+        "kind": "ExecCredential",
+        "spec": {
+            "interactive": False,
+            "cluster": {
+                "server": "https://exec-info.invalid:6443",
+                "tls-server-name": "kubernetes",
+                "insecure-skip-tls-verify": True,
+                "certificate-authority-data": ca_data,
+                "proxy-url": "http://proxy.invalid:3128",
+                "disable-compression": True,
+                "config": {"audience": "06e3fbd18de8"},
+            },
+        },
+    }
+
+    await KubeAuth(kubeconfig=kubeconfig, url="https://override.invalid:6443")
+    exec_info = json.loads((tmp_path / "exec-info.json").read_text())
+    assert exec_info["spec"]["cluster"]["server"] == "https://override.invalid:6443"
+
+
+@pytest.mark.parametrize("source", ["file", "pem-data"])
+async def test_exec_info_ca(tmp_path, source):
+    pem = "-----BEGIN CERTIFICATE-----\nnot a real CA\n-----END CERTIFICATE-----\n"
+    cluster = {"server": "https://exec-info.invalid:6443"}
+    if source == "file":
+        (tmp_path / "ca.crt").write_text(pem)
+        cluster["certificate-authority"] = str(tmp_path / "ca.crt")
+    else:
+        cluster["certificate-authority-data"] = pem
+    kubeconfig = _exec_info_kubeconfig(tmp_path, cluster, provide_cluster_info=True)
+    await KubeAuth(kubeconfig=kubeconfig)
+    exec_info = json.loads((tmp_path / "exec-info.json").read_text())
+    assert exec_info["spec"]["cluster"] == {
+        "server": "https://exec-info.invalid:6443",
+        "certificate-authority-data": base64.b64encode(pem.encode()).decode(),
+        "config": None,
+    }
 
 
 async def test_token(kubeconfig_with_token):

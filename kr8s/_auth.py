@@ -176,6 +176,27 @@ class KubeAuth:
         if "tls-server-name" in self._cluster:
             self.tls_server_name = self._cluster["tls-server-name"]
 
+        if "certificate-authority" in self._cluster:
+            server_ca_path = anyio.Path(self._cluster["certificate-authority"])
+            if await server_ca_path.exists():
+                self.server_ca_file = self._cluster["certificate-authority"]
+            else:
+                self.server_ca_file = (
+                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
+                    / server_ca_path
+                )
+        if "certificate-authority-data" in self._cluster:
+            async with NamedTemporaryFile(delete=False) as ca_file:
+                if "-----" in self._cluster["certificate-authority-data"]:
+                    ca_data = self._cluster["certificate-authority-data"].encode()
+                else:
+                    ca_data = base64.b64decode(
+                        self._cluster["certificate-authority-data"]
+                    )
+
+                await ca_file.write_bytes(ca_data)
+                self.server_ca_file = str(ca_file)
+
         if "exec" in self._user:
             if (
                 self._user["exec"]["apiVersion"]
@@ -190,6 +211,7 @@ class KubeAuth:
             env.update(
                 **{e["name"]: e["value"] for e in self._user["exec"].get("env") or []}
             )
+            env["KUBERNETES_EXEC_INFO"] = json.dumps(await self._exec_info())
             data = json.loads(await check_output(command, *args, env=env))["status"]
             if "token" in data:
                 self._user["token"] = data["token"]
@@ -233,26 +255,6 @@ class KubeAuth:
                     cert_data = base64.b64decode(self._user["client-certificate-data"])
                 await cert_file.write_bytes(cert_data)
                 self.client_cert_file = str(cert_file)
-        if "certificate-authority" in self._cluster:
-            server_ca_path = anyio.Path(self._cluster["certificate-authority"])
-            if await server_ca_path.exists():
-                self.server_ca_file = self._cluster["certificate-authority"]
-            else:
-                self.server_ca_file = (
-                    anyio.Path(self.kubeconfig.get_path(self._use_context)).parent
-                    / server_ca_path
-                )
-        if "certificate-authority-data" in self._cluster:
-            async with NamedTemporaryFile(delete=False) as ca_file:
-                if "-----" in self._cluster["certificate-authority-data"]:
-                    ca_data = self._cluster["certificate-authority-data"].encode()
-                else:
-                    ca_data = base64.b64decode(
-                        self._cluster["certificate-authority-data"]
-                    )
-
-                await ca_file.write_bytes(ca_data)
-                self.server_ca_file = str(ca_file)
         if "token" in self._user:
             self.token = self._user["token"]
         if "username" in self._user or "password" in self._user:
@@ -268,6 +270,41 @@ class KubeAuth:
                 )
             # TODO: Handle refreshing OIDC token if missing or expired
             self.token = self._user["auth-provider"]["config"]["id-token"]
+
+    async def _exec_info(self) -> dict:
+        """Build the ExecCredential that client-go passes to an exec plugin.
+
+        kr8s captures the plugin's output, so it cannot prompt the user;
+        ``interactive`` is always false.
+        """
+        spec: dict = {"interactive": False}
+        if self._user["exec"].get("provideClusterInfo"):
+            cluster: dict = {"server": self._url or self._cluster["server"]}
+            if self._cluster.get("tls-server-name"):
+                cluster["tls-server-name"] = self._cluster["tls-server-name"]
+            if self._cluster.get("insecure-skip-tls-verify"):
+                cluster["insecure-skip-tls-verify"] = True
+            if self.server_ca_file:
+                ca_data = await anyio.Path(self.server_ca_file).read_bytes()
+                if ca_data:
+                    cluster["certificate-authority-data"] = base64.b64encode(
+                        ca_data
+                    ).decode()
+            if self._cluster.get("proxy-url"):
+                cluster["proxy-url"] = self._cluster["proxy-url"]
+            if self._cluster.get("disable-compression"):
+                cluster["disable-compression"] = True
+            # client-go always sends "config", as null without the extension.
+            cluster["config"] = None
+            for extension in self._cluster.get("extensions") or []:
+                if extension["name"] == "client.authentication.k8s.io/exec":
+                    cluster["config"] = extension["extension"]
+            spec["cluster"] = cluster
+        return {
+            "apiVersion": self._user["exec"]["apiVersion"],
+            "kind": "ExecCredential",
+            "spec": spec,
+        }
 
     async def _load_service_account(self) -> None:
         """Load credentials from service account."""
