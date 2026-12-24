@@ -23,7 +23,6 @@ import anyio
 import httpx
 import httpx_ws
 from cachetools import TTLCache  # type: ignore
-from cryptography import x509
 from packaging.version import InvalidVersion
 from packaging.version import parse as parse_version
 
@@ -335,7 +334,7 @@ class Api:
     async def whoami(self):
         """Retrieve the subject that's currently authenticated.
 
-        Inspired by `kubectl whoami`.
+        Equivalent to `kubectl auth whoami`.
 
         Returns:
             str: The subject that's currently authenticated.
@@ -343,25 +342,18 @@ class Api:
         return await self.async_whoami()
 
     async def async_whoami(self):
-        if self.auth.token:
-            payload = {
-                "apiVersion": "authentication.k8s.io/v1",
-                "kind": "TokenReview",
-                "spec": {"token": self.auth.token},
-            }
-            async with self.call_api(
-                "POST",
-                version="authentication.k8s.io/v1",
-                url="tokenreviews",
-                content=json.dumps(payload),
-            ) as r:
-                data = r.json()
-                return data["status"]["user"]["username"]
-        elif self.auth.client_cert_file:
-            with open(self.auth.client_cert_file, "rb") as f:
-                cert = x509.load_pem_x509_certificate(f.read())
-                [name] = cert.subject.get_attributes_for_oid(x509.OID_COMMON_NAME)
-                return name.value
+        payload = {
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "SelfSubjectReview",
+        }
+        async with self.call_api(
+            "POST",
+            version="authentication.k8s.io/v1",
+            url="selfsubjectreviews",
+            content=json.dumps(payload),
+        ) as r:
+            data = r.json()
+            return data["status"]["userInfo"]["username"]
 
     async def lookup_kind(self, kind) -> tuple[str, str, bool]:
         """Lookup a Kubernetes resource kind.
