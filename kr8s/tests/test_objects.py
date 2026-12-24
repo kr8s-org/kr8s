@@ -7,6 +7,7 @@ import pathlib
 import platform
 import tempfile
 import time
+import uuid
 from contextlib import suppress
 from unittest import mock
 
@@ -25,6 +26,7 @@ from kr8s.asyncio.objects import (
     ConfigMap,
     Deployment,
     Ingress,
+    Job,
     Node,
     PersistentVolume,
     Pod,
@@ -39,6 +41,7 @@ from kr8s.asyncio.objects import (
 from kr8s.asyncio.portforward import PortForward
 from kr8s.objects import APIObject as SyncAPIObject
 from kr8s.objects import Pod as SyncPod
+from kr8s.objects import ReplicationController as SyncReplicationController
 from kr8s.objects import Service as SyncService
 from kr8s.objects import (
     get_class as sync_get_class,
@@ -754,6 +757,71 @@ async def test_deployment_scale(example_deployment_spec):
     await deployment.scale(1)
     assert deployment.replicas == 1
     await deployment.delete()
+
+
+async def test_job_delete_cascades_to_pods(example_job_spec):
+    # The server default for a Job is Orphan, so delete() must send Background.
+    job = await Job(example_job_spec)
+    await job.create()
+    pod = await Pod.get(
+        namespace=job.namespace, label_selector={"job-name": job.name}, timeout=60
+    )
+    await job.delete()
+    with anyio.move_on_after(60) as scope:
+        while "deletionTimestamp" not in pod.metadata:
+            await anyio.sleep(0.1)
+            try:
+                await pod.refresh()
+            except NotFoundError:
+                break
+    assert not scope.cancelled_caught, "Pod was orphaned"
+
+
+async def test_job_delete_orphan(example_job_spec):
+    job = await Job(example_job_spec)
+    await job.create()
+    pod = await Pod.get(
+        namespace=job.namespace, label_selector={"job-name": job.name}, timeout=60
+    )
+    try:
+        await job.delete(propagation_policy="Orphan")
+        await job.wait("delete", timeout=60)
+        await pod.refresh()
+        assert "deletionTimestamp" not in pod.metadata
+        assert not pod.metadata.get("ownerReferences")
+    finally:
+        await pod.delete(force=True)
+
+
+def test_replicationcontroller_delete_cascades_to_pods_sync(ns, pause_image):
+    # The server default for a ReplicationController is Orphan.
+    name = "example-" + uuid.uuid4().hex[:10]
+    rc = SyncReplicationController(
+        {
+            "apiVersion": "v1",
+            "kind": "ReplicationController",
+            "metadata": {"name": name, "namespace": ns},
+            "spec": {
+                "replicas": 1,
+                "selector": {"app": name},
+                "template": {
+                    "metadata": {"labels": {"app": name}},
+                    "spec": {"containers": [{"name": "pause", "image": pause_image}]},
+                },
+            },
+        }
+    )
+    rc.create()
+    pod = SyncPod.get(namespace=ns, label_selector={"app": name}, timeout=60)
+    rc.delete()
+    deadline = time.monotonic() + 60
+    while "deletionTimestamp" not in pod.metadata:
+        assert time.monotonic() < deadline, "Pod was orphaned"
+        time.sleep(0.1)
+        try:
+            pod.refresh()
+        except NotFoundError:
+            break
 
 
 async def test_node():
