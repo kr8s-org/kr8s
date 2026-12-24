@@ -257,6 +257,23 @@ class KubeAuth:
                 self.server_ca_file = str(ca_file)
         if "token" in self._user:
             self.token = self._user["token"]
+        if self._user.get("tokenFile"):
+            # Like client-go, a readable tokenFile takes precedence over token.
+            # The file is read again on each reauthentication, so a rotated
+            # token is picked up after a 401. If the file cannot be read, use
+            # token: client-go uses the last token it read, but kr8s mostly
+            # reauthenticates because the server refused that token.
+            token_file = _resolve_kubeconfig_path(self._user["tokenFile"], user_path)
+            try:
+                async with await anyio.open_file(token_file) as f:
+                    token = (await f.read()).strip()
+                if not token:
+                    raise ValueError(f"Read empty token from file {token_file}")
+                self.token = token
+            except (OSError, ValueError) as e:
+                if not self._user.get("token"):
+                    raise
+                logger.warning("Unable to read token file, using token: %s", e)
         if "username" in self._user or "password" in self._user:
             raise ValueError(
                 "username/password authentication was removed in Kubernetes 1.19, "

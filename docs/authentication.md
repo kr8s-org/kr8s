@@ -38,6 +38,7 @@ When reading from a kube config file the following authentication methods are su
 
 - Client certificate
 - Token
+- Token file (read again when the API server answers 401 or 403)
 - Exec
 - OIDC
 

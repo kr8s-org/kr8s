@@ -578,6 +578,67 @@ async def test_exec_bare_command_uses_path(tmp_path, monkeypatch):
     assert auth.token == "from-path"
 
 
+@pytest.mark.parametrize("absolute", [True, False])
+async def test_token_file(k8s_cluster, k8s_token, tmp_path, monkeypatch, absolute):
+    (tmp_path / "token").write_text(f"{k8s_token}\n")
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    kubeconfig["users"][0]["user"] = {
+        "tokenFile": str(tmp_path / "token") if absolute else "token"
+    }
+    (tmp_path / "config").write_text(yaml.safe_dump(kubeconfig))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    api = await kr8s.asyncio.api(kubeconfig=str(tmp_path / "config"))
+    assert await api.whoami() == "system:serviceaccount:default:pytest"
+
+
+async def test_token_file_precedence_and_rotation(tmp_path):
+    first, second = write_split_kubeconfig(
+        tmp_path,
+        cluster={"server": "https://c.invalid"},
+        user={"token": "inline", "tokenFile": "token"},
+    )
+    token_file = second / "token"
+    token_file.write_text("from-file\n")
+
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+    assert auth.token == "from-file"
+
+    token_file.write_text("rotated")
+    await auth.reauthenticate()
+    assert auth.token == "rotated"
+
+    token_file.unlink()
+    await auth.reauthenticate()
+    assert auth.token == "inline"
+
+
+@pytest.mark.parametrize(
+    "user", [{"tokenFile": "token"}, {"token": "", "tokenFile": "token"}]
+)
+async def test_token_file_unreadable(tmp_path, user):
+    first, second = write_split_kubeconfig(
+        tmp_path, cluster={"server": "https://c.invalid"}, user=user
+    )
+    kubeconfig = f"{first / 'config'}:{second / 'config'}"
+    with pytest.raises(FileNotFoundError):
+        await KubeAuth(kubeconfig=kubeconfig)
+
+    (second / "token").write_text("\n")
+    with pytest.raises(ValueError, match="empty token"):
+        await KubeAuth(kubeconfig=kubeconfig)
+
+
+async def test_token_file_empty_is_ignored(tmp_path):
+    first, second = write_split_kubeconfig(
+        tmp_path, cluster={"server": "https://c.invalid"}, user={"tokenFile": ""}
+    )
+    auth = await KubeAuth(kubeconfig=f"{first / 'config'}:{second / 'config'}")
+    assert auth.token is None
+
+
 async def test_certs_not_encoded(kubeconfig_with_decoded_certs):
     api = await kr8s.asyncio.api(kubeconfig=kubeconfig_with_decoded_certs)
     assert await anext(api.get("pods", namespace=kr8s.ALL))
