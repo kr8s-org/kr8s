@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
+import json
 import queue
 import sys
 import threading
@@ -9,6 +10,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
@@ -410,6 +412,160 @@ async def test_api_resources_cache(caplog: pytest.LogCaptureFixture) -> None:
     assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
     await api.api_resources()
     assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
+
+
+async def test_api_resources_aggregated_discovery() -> None:
+    api = await kr8s.asyncio.api()
+    send = httpx.AsyncClient.send
+    paths = []
+
+    async def counting_send(self, request, **kwargs):
+        paths.append(request.url.path)
+        return await send(self, request, **kwargs)
+
+    async def legacy_send(self, request, **kwargs):
+        request.headers["Accept"] = "application/json"
+        return await counting_send(self, request, **kwargs)
+
+    with patch.object(httpx.AsyncClient, "send", counting_send):
+        aggregated = await api.async_api_resources_uncached()
+    assert paths == ["/api", "/apis"]
+
+    paths.clear()
+    with patch.object(httpx.AsyncClient, "send", legacy_send):
+        legacy = await api.async_api_resources_uncached()
+    assert len(paths) > 2
+
+    # Other tests may add CRDs at the same time, so compare the built-in groups only.
+    # The per group version format also has storageVersionHash, aggregated discovery does not.
+    def builtin(group):
+        return "." not in group or group.endswith(".k8s.io")
+
+    def builtin_resources(resources):
+        return [
+            {k: v for k, v in r.items() if k != "storageVersionHash"}
+            for r in resources
+            if builtin(r["version"].rpartition("/")[0])
+        ]
+
+    assert builtin_resources(aggregated) == builtin_resources(legacy)
+    assert {r["version"] for r in builtin_resources(aggregated)} >= {
+        "v1",
+        "apps/v1",
+        "autoscaling/v1",
+        "autoscaling/v2",
+    }
+
+
+def _discovery_response(request, body, content_type="application/json"):
+    return httpx.Response(
+        200,
+        content=json.dumps(body),
+        headers={"content-type": content_type},
+        request=request,
+    )
+
+
+async def test_api_resources_legacy_discovery() -> None:
+    api = await kr8s.asyncio.api()
+    bodies = {
+        "/api": {"kind": "APIVersions", "versions": ["v1"]},
+        "/api/v1": {
+            "resources": [
+                {"name": "pods", "singularName": "pod", "namespaced": True},
+                {"name": "pods/log", "singularName": "", "namespaced": True},
+            ]
+        },
+        "/apis": {
+            "kind": "APIGroupList",
+            "groups": [
+                {
+                    "name": "example.com",
+                    "versions": [
+                        {"groupVersion": "example.com/v1", "version": "v1"},
+                        {"groupVersion": "example.com/v2", "version": "v2"},
+                    ],
+                },
+            ],
+        },
+        "/apis/example.com/v1": {"resources": [{"name": "foos", "namespaced": False}]},
+        "/apis/example.com/v2": {"resources": [{"name": "foos", "namespaced": True}]},
+    }
+
+    async def send(self, request, **kwargs):
+        return _discovery_response(request, bodies[request.url.path])
+
+    with patch.object(httpx.AsyncClient, "send", send):
+        resources = await api.async_api_resources_uncached()
+    assert resources == [
+        {"version": "v1", "name": "pods", "singularName": "pod", "namespaced": True},
+        {"version": "example.com/v1", "name": "foos", "namespaced": False},
+        {"version": "example.com/v2", "name": "foos", "namespaced": True},
+    ]
+
+
+async def test_api_resources_aggregated_discovery_stale(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger="kr8s")
+    api = await kr8s.asyncio.api()
+    aggregated = "application/json; g=apidiscovery.k8s.io;as=APIGroupDiscoveryList;v=v2"
+
+    def foos(scope, **extra):
+        return {
+            "resource": "foos",
+            "responseKind": {"group": "", "version": "", "kind": "Foo"},
+            "scope": scope,
+            "singularResource": "foo",
+            "verbs": ["get"],
+            **extra,
+        }
+
+    bodies = {
+        "/api": {"kind": "APIGroupDiscoveryList", "items": []},
+        "/apis": {
+            "kind": "APIGroupDiscoveryList",
+            "items": [
+                {
+                    "metadata": {"name": "example.com"},
+                    "versions": [
+                        {
+                            "version": "v2",
+                            "freshness": "Stale",
+                            "resources": [foos("Namespaced")],
+                        },
+                        {
+                            "version": "v1",
+                            "freshness": "Current",
+                            "resources": [
+                                foos("Cluster", shortNames=["fo"], categories=["all"]),
+                                {"resource": "bars", "responseKind": {}},
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+    }
+
+    async def send(self, request, **kwargs):
+        return _discovery_response(request, bodies[request.url.path], aggregated)
+
+    with patch.object(httpx.AsyncClient, "send", send):
+        resources = await api.async_api_resources_uncached()
+    assert "Skipping stale API group version example.com/v2" in caplog.text
+    assert resources == [
+        {
+            "version": "example.com/v1",
+            "name": "foos",
+            "singularName": "foo",
+            "namespaced": False,
+            "kind": "Foo",
+            "verbs": ["get"],
+            "shortNames": ["fo"],
+            "categories": ["all"],
+        }
+    ]
 
 
 async def test_api_timeout() -> None:
