@@ -343,7 +343,7 @@ CustomObject = new_class(
 
 The [](#kr8s.objects.APIObject) base class contains helper methods such as `.create()`, `.delete()`, `.patch()`, `.exists()`, etc.
 
-There are also optional helpers that can be enabled for resources that support them. For example you can enable `.scale()` for resources which support updating the number of replicas.
+There are also optional helpers that can be enabled for resources that support them. For example you can enable `.scale()` for resources which support updating the number of replicas. Like `kubectl scale`, `.scale()` patches the `scale` subresource when the resource has one, and patches the `scalable_spec` key otherwise. When the `scale` subresource exists, the write does not use `scalable_spec`. For a custom resource, set `scalable_spec` to the `specReplicasPath` of its CRD (without the leading `.spec.`), so that `.replicas` reads the same field.
 
 `````{tab-set}
 

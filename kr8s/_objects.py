@@ -486,14 +486,60 @@ class APIObject:
             raise e
 
     async def scale(self, replicas: int | None = None) -> None:
-        """Scale this object in Kubernetes."""
+        """Scale this object in Kubernetes.
+
+        Args:
+            replicas: The number of replicas to scale to.
+
+        Raises:
+            NotImplementedError: If the object is not scalable.
+            ValueError: If replicas is not provided.
+            NotFoundError: If the object does not exist in Kubernetes.
+
+        Example:
+            >>> from kr8s.objects import Deployment
+            >>> deployment = Deployment.get("my-deployment")
+            >>> deployment.scale(3)
+        """
         return await self.async_scale(replicas=replicas)
 
     async def async_scale(self, replicas: int | None = None) -> None:
-        """Scale this object in Kubernetes."""
+        """Scale this object in Kubernetes.
+
+        Args:
+            replicas: The number of replicas to scale to.
+
+        Raises:
+            NotImplementedError: If the object is not scalable.
+            ValueError: If replicas is not provided.
+            NotFoundError: If the object does not exist in Kubernetes.
+        """
         if not self.scalable:
             raise NotImplementedError(f"{self.kind} is not scalable")
+        if replicas is None:
+            raise ValueError("No replicas provided")
         await self.async_exists(ensure=True)
+        try:
+            # Like kubectl scale, patch the scale subresource. It has its own RBAC
+            # and knows where a custom resource keeps its replica count.
+            assert self.api
+            async with self.api.call_api(
+                "PATCH",
+                version=self.version,
+                url=f"{self.endpoint}/{self.name}/scale",
+                namespace=self.namespace,
+                content=json.dumps({"spec": {"replicas": replicas}}),
+                headers={"Content-Type": "application/merge-patch+json"},
+            ):
+                pass
+        except ServerError as e:
+            # A 404 means the resource has no scale subresource (e.g. a Job), or the
+            # object is gone. In the second case the patch below raises NotFoundError.
+            if not (e.response and e.response.status_code == 404):
+                raise e
+        else:
+            await self.async_refresh()
+            return
         await self.async_patch(
             {"spec": dot_to_nested_dict(self.scalable_spec, replicas)}
         )

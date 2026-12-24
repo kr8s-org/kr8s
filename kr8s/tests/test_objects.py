@@ -23,13 +23,18 @@ from kr8s._exec import CompletedExec, ExecError
 from kr8s.asyncio.objects import (
     APIObject,
     ConfigMap,
+    CustomResourceDefinition,
     Deployment,
     Ingress,
+    Job,
     Node,
     PersistentVolume,
     Pod,
+    Role,
+    RoleBinding,
     Secret,
     Service,
+    ServiceAccount,
     get_class,
     new_class,
     object_from_name_type,
@@ -754,6 +759,200 @@ async def test_deployment_scale(example_deployment_spec):
     await deployment.scale(1)
     assert deployment.replicas == 1
     await deployment.delete()
+
+
+async def test_deployment_scale_requires_replicas(example_deployment_spec):
+    example_deployment_spec["spec"]["replicas"] = 2
+    deployment = await Deployment(example_deployment_spec)
+    await deployment.create()
+    try:
+        with anyio.fail_after(5):
+            with pytest.raises(ValueError, match="No replicas provided"):
+                await deployment.scale()
+        await deployment.refresh()
+        assert deployment.replicas == 2
+    finally:
+        await deployment.delete()
+
+
+async def _deployment_as_serviceaccount(deployment, rules, k8s_cluster, ns, tmp_path):
+    """Return ``deployment`` seen by a new service account that has only ``rules``."""
+    sa = await ServiceAccount({"metadata": {"name": "scaler", "namespace": ns}})
+    await sa.create()
+    role = await Role({"metadata": {"name": "scaler", "namespace": ns}, "rules": rules})
+    await role.create()
+    binding = await RoleBinding(
+        {
+            "metadata": {"name": "scaler", "namespace": ns},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "Role",
+                "name": "scaler",
+            },
+            "subjects": [{"kind": "ServiceAccount", "name": "scaler", "namespace": ns}],
+        }
+    )
+    await binding.create()
+
+    kubeconfig = yaml.safe_load(k8s_cluster.kubeconfig_path.read_text())
+    token = k8s_cluster.kubectl("create", "token", "scaler", "-n", ns).strip()
+    kubeconfig["users"][0]["user"] = {"token": token}
+    kubeconfig_path = tmp_path / "kubeconfig"
+    kubeconfig_path.write_text(yaml.safe_dump(kubeconfig))
+    api = await kr8s.asyncio.api(kubeconfig=kubeconfig_path)
+
+    view = await Deployment(deployment.name, namespace=ns, api=api)
+    await view.refresh()
+    return view
+
+
+async def test_deployment_scale_with_scale_rbac_only(
+    example_deployment_spec, k8s_cluster, ns, tmp_path
+):
+    deployment = await Deployment(example_deployment_spec)
+    await deployment.create()
+    try:
+        rules = [
+            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"]},
+            {
+                "apiGroups": ["apps"],
+                "resources": ["deployments/scale"],
+                "verbs": ["patch"],
+            },
+        ]
+        scaler_view = await _deployment_as_serviceaccount(
+            deployment, rules, k8s_cluster, ns, tmp_path
+        )
+        with pytest.raises(kr8s.ServerError, match="forbidden"):
+            await scaler_view.patch({"spec": {"replicas": 3}})
+        await scaler_view.scale(2)
+        assert scaler_view.replicas == 2
+        await deployment.refresh()
+        assert deployment.replicas == 2
+    finally:
+        await deployment.delete()
+
+
+async def test_deployment_scale_forbidden(
+    example_deployment_spec, k8s_cluster, ns, tmp_path
+):
+    deployment = await Deployment(example_deployment_spec)
+    await deployment.create()
+    try:
+        rules = [
+            {
+                "apiGroups": ["apps"],
+                "resources": ["deployments"],
+                "verbs": ["get", "patch"],
+            }
+        ]
+        view = await _deployment_as_serviceaccount(
+            deployment, rules, k8s_cluster, ns, tmp_path
+        )
+        # A 403 from the scale subresource must not fall back to a main resource patch.
+        with pytest.raises(kr8s.ServerError, match="deployments/scale"):
+            await view.scale(2)
+        await deployment.refresh()
+        assert deployment.replicas == 1
+    finally:
+        await deployment.delete()
+
+
+async def test_custom_resource_scale_subresource(ns):
+    # A CRD is cluster-wide: name its group after the test namespace, so that a
+    # CRD a killed run left behind cannot collide with this one.
+    group = f"{ns}.kr8s.org"
+    crd = await CustomResourceDefinition(
+        {
+            "metadata": {"name": f"widgets.{group}"},
+            "spec": {
+                "group": group,
+                "scope": "Namespaced",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget"},
+                "versions": [
+                    {
+                        "name": "v1",
+                        "served": True,
+                        "storage": True,
+                        "subresources": {
+                            "scale": {
+                                "specReplicasPath": ".spec.size",
+                                "statusReplicasPath": ".status.size",
+                            }
+                        },
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "type": "object",
+                                "properties": {
+                                    "spec": {
+                                        "type": "object",
+                                        "properties": {"size": {"type": "integer"}},
+                                    },
+                                    "status": {
+                                        "type": "object",
+                                        "properties": {"size": {"type": "integer"}},
+                                    },
+                                },
+                            }
+                        },
+                    }
+                ],
+            },
+        }
+    )
+    await crd.create()
+    try:
+        with anyio.fail_after(30):
+            while not any(
+                c["type"] == "Established" and c["status"] == "True"
+                for c in crd.raw.get("status", {}).get("conditions") or []
+            ):
+                await anyio.sleep(0.1)
+                await crd.refresh()
+
+        # The default scalable_spec ("replicas") is not where this resource keeps
+        # its replica count. The scale subresource knows the real path.
+        Widget = new_class(
+            kind="Widget",
+            version=f"{group}/v1",
+            namespaced=True,
+            scalable=True,
+        )
+        widget = await Widget(
+            {"metadata": {"name": "foo", "namespace": ns}, "spec": {"size": 1}}
+        )
+        await widget.create()
+        with anyio.fail_after(30):
+            await widget.scale(3)
+        assert widget.spec.size == 3
+    finally:
+        await crd.delete()
+        with anyio.fail_after(30):
+            while await crd.exists():
+                await anyio.sleep(0.1)
+
+
+async def test_job_scale_without_scale_subresource(ns, pause_image):
+    job = await Job(
+        {
+            "metadata": {"name": "scale-job", "namespace": ns},
+            "spec": {
+                "parallelism": 1,
+                "template": {
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{"name": "pause", "image": pause_image}],
+                    }
+                },
+            },
+        }
+    )
+    await job.create()
+    try:
+        await job.scale(2)
+        assert job.replicas == 2
+    finally:
+        await job.delete(propagation_policy="Foreground")
 
 
 async def test_node():
