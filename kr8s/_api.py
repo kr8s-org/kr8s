@@ -46,6 +46,64 @@ if sys.version_info < (3, 11):
 ALL = "all"
 logger = logging.getLogger(__name__)
 _HTTPX_WS_VERSION = parse_version(metadata_version("httpx-ws"))
+# Ask for aggregated discovery first and the per group version format second, as client-go does
+# https://github.com/kubernetes/client-go/blob/v0.37.3/discovery/discovery_client.go#L61-L68
+DISCOVERY_ACCEPT_HEADERS = {
+    "Accept": "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json"
+}
+
+
+def _is_aggregated_discovery(response: httpx.Response) -> bool:
+    """Check whether a discovery response is an aggregated discovery document."""
+    media_type, *params = response.headers.get("content-type", "").split(";")
+    parameters = dict(p.strip().split("=", 1) for p in params if "=" in p)
+    return (
+        media_type.strip() == "application/json"
+        and parameters.get("g") == "apidiscovery.k8s.io"
+        and parameters.get("v") == "v2"
+        and parameters.get("as") == "APIGroupDiscoveryList"
+    )
+
+
+def _aggregated_discovery_resources(groups: list[dict]) -> list[dict]:
+    """Convert aggregated discovery groups into the per group version resource format.
+
+    The groups and versions are sorted in the same order as the per group version
+    requests. Stale group versions and resources without a kind are skipped, as
+    client-go does.
+    """
+    resources = []
+
+    def group_name(group: dict) -> str:
+        return (group.get("metadata") or {}).get("name", "")
+
+    for group in sorted(groups or [], key=group_name):
+        name = group_name(group)
+        group_versions = {}
+        for v in group.get("versions") or []:
+            gv = f"{name}/{v['version']}" if name else v["version"]
+            if v.get("freshness") == "Stale":
+                logger.debug(f"Skipping stale API group version {gv}")
+                continue
+            group_versions[gv] = v
+        for group_version in sort_versions(list(group_versions)):
+            for r in group_versions[group_version].get("resources") or []:
+                kind = (r.get("responseKind") or {}).get("kind")
+                if not kind:
+                    continue
+                resource = {
+                    "version": group_version,
+                    "name": r["resource"],
+                    "singularName": r.get("singularResource", ""),
+                    "namespaced": r.get("scope") == "Namespaced",
+                    "kind": kind,
+                    "verbs": r.get("verbs") or [],
+                }
+                for key in ("shortNames", "categories"):
+                    if key in r:
+                        resource[key] = r[key]
+                resources.append(resource)
+    return resources
 
 
 @contextmanager
@@ -158,7 +216,8 @@ class Api:
             parts.append(version)
         if namespace:
             parts.extend(["namespaces", namespace])
-        parts.append(url)
+        if url:
+            parts.append(url)
         return "/".join(parts)
 
     @contextlib.asynccontextmanager
@@ -699,23 +758,32 @@ class Api:
     async def async_api_resources_uncached(self) -> list[dict]:
         """Get the Kubernetes API resources."""
         resources = []
-        async with self.call_api(method="GET", version="", base="/api") as response:
+        async with self.call_api(
+            method="GET", version="", base="/api", headers=DISCOVERY_ACCEPT_HEADERS
+        ) as response:
             core_api_list = response.json()
-
-        for version in core_api_list["versions"]:
-            async with self.call_api(
-                method="GET", version="", base="/api", url=version
-            ) as response:
-                resource = response.json()
-            resources.extend(
-                [
-                    {"version": version, **r}
-                    for r in resource["resources"]
-                    if "/" not in r["name"]
-                ]
-            )
-        async with self.call_api(method="GET", version="", base="/apis") as response:
+        if _is_aggregated_discovery(response):
+            resources.extend(_aggregated_discovery_resources(core_api_list["items"]))
+        else:
+            for version in core_api_list["versions"]:
+                async with self.call_api(
+                    method="GET", version="", base="/api", url=version
+                ) as response:
+                    resource = response.json()
+                resources.extend(
+                    [
+                        {"version": version, **r}
+                        for r in resource["resources"]
+                        if "/" not in r["name"]
+                    ]
+                )
+        async with self.call_api(
+            method="GET", version="", base="/apis", headers=DISCOVERY_ACCEPT_HEADERS
+        ) as response:
             api_list = response.json()
+        if _is_aggregated_discovery(response):
+            resources.extend(_aggregated_discovery_resources(api_list["items"]))
+            return resources
         for api in sorted(api_list["groups"], key=lambda d: d["name"]):
             for api_version in sort_versions(
                 api["versions"], key=lambda x: x["groupVersion"]
