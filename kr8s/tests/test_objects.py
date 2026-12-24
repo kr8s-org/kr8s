@@ -7,6 +7,7 @@ import pathlib
 import platform
 import tempfile
 import time
+import uuid
 from contextlib import suppress
 from unittest import mock
 
@@ -20,14 +21,17 @@ from kr8s._api import Api
 from kr8s._async_utils import anext
 from kr8s._exceptions import NotFoundError
 from kr8s._exec import CompletedExec, ExecError
+from kr8s._objects import _drain_evicts, _drain_refuses, _evict_until_gone
 from kr8s.asyncio.objects import (
     APIObject,
     ConfigMap,
+    DaemonSet,
     Deployment,
     Ingress,
     Node,
     PersistentVolume,
     Pod,
+    PodDisruptionBudget,
     Secret,
     Service,
     get_class,
@@ -38,6 +42,7 @@ from kr8s.asyncio.objects import (
 )
 from kr8s.asyncio.portforward import PortForward
 from kr8s.objects import APIObject as SyncAPIObject
+from kr8s.objects import Node as SyncNode
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 from kr8s.objects import (
@@ -790,6 +795,454 @@ async def test_node_taint():
 
     with pytest.raises(NotFoundError):
         await node.taint(key="key123", value="value1", effect="NoSchedule-")
+
+
+async def test_pod_evict(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    await pod.wait("condition=Ready")
+    await pod.evict(grace_period=0)
+    await pod.wait("delete", timeout=30)
+    with pytest.raises(NotFoundError):
+        await pod.evict()
+
+
+async def test_pod_evict_names_its_uid(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    stale = await Pod(pod.raw)
+    await pod.delete(grace_period=0)
+    await pod.wait("delete", timeout=30)
+    replacement = await Pod(example_pod_spec)
+    await replacement.create()
+    try:
+        with pytest.raises(kr8s.ServerError) as e:
+            await stale.evict(grace_period=0)
+        assert e.value.response is not None
+        assert e.value.response.status_code == 409
+        await replacement.async_refresh()
+        assert "deletionTimestamp" not in replacement.metadata
+    finally:
+        await replacement.delete(grace_period=0)
+
+
+def test_pod_evict_sync(example_pod_spec):
+    pod = SyncPod(example_pod_spec)
+    pod.create()
+    pod.evict(grace_period=0)
+    pod.wait("delete", timeout=30)
+
+
+async def test_pod_evict_refused_by_pdb(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    await pod.wait("condition=Ready")
+    pdb = await PodDisruptionBudget(
+        {
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": pod.name, "namespace": pod.namespace},
+            "spec": {
+                "minAvailable": 1,
+                "selector": {"matchLabels": {"hello": "world"}},
+            },
+        }
+    )
+    await pdb.create()
+    await pdb.wait("jsonpath='{.status.currentHealthy}'=1", timeout=30)
+    with pytest.raises(kr8s.ServerError) as e:
+        await pod.evict()
+    assert e.value.response is not None
+    assert e.value.response.status_code == 429
+    await pdb.delete()
+    await pod.delete(force=True)
+
+
+@pytest.fixture
+async def kubeletless_node():
+    # A Node object with no kubelet behind it: drain() can empty it without
+    # stopping the Pods of the one real node of the test cluster. Its Pods
+    # must go with a grace period of 0, as no kubelet confirms a deletion.
+    name = f"kr8s-test-{uuid.uuid4().hex[:10]}"
+    node = await Node({"metadata": {"name": name, "labels": {"kr8s-test": name}}})
+    await node.create()
+    yield node
+    await node.delete()
+
+
+async def _pod_on(node, spec, name):
+    spec = copy.deepcopy(spec)
+    spec["metadata"]["name"] = name
+    spec["spec"]["nodeName"] = node.name
+    pod = await Pod(spec)
+    await pod.create()
+    return pod
+
+
+async def test_node_drain(example_pod_spec, kubeletless_node):
+    node = kubeletless_node
+    one = await _pod_on(node, example_pod_spec, f"{node.name}-one")
+    two = await _pod_on(node, example_pod_spec, f"{node.name}-two")
+    daemonset = await DaemonSet(
+        {
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "metadata": {"name": node.name, "namespace": one.namespace},
+            "spec": {
+                "selector": {"matchLabels": {"kr8s-test": node.name}},
+                "template": {
+                    "metadata": {"labels": {"kr8s-test": node.name}},
+                    "spec": {
+                        "nodeSelector": {"kr8s-test": node.name},
+                        "containers": example_pod_spec["spec"]["containers"],
+                    },
+                },
+            },
+        }
+    )
+    await daemonset.create()
+    # No kubelet runs a Pod on this node, so a Pod that the DaemonSet
+    # controls is bound to it by hand.
+    ds_spec = copy.deepcopy(example_pod_spec)
+    ds_spec["metadata"]["labels"] = {"kr8s-test": node.name}
+    ds_spec["metadata"]["ownerReferences"] = [
+        {
+            "apiVersion": "apps/v1",
+            "kind": "DaemonSet",
+            "name": daemonset.name,
+            "uid": daemonset.metadata.uid,
+            "controller": True,
+        }
+    ]
+    ds_pod = await _pod_on(node, ds_spec, f"{node.name}-daemon")
+
+    # Pods with no controller are evicted only with force, as in kubectl.
+    with pytest.raises(ValueError, match=f"{one.name} declares no controller"):
+        await node.drain(timeout=60, grace_period=0)
+    assert await one.exists()
+    assert await two.exists()
+
+    await node.drain(timeout=60, grace_period=0, force=True)
+
+    assert node.unschedulable
+    assert not await one.exists()
+    assert not await two.exists()
+    assert await ds_pod.exists(), "drain evicted a DaemonSet Pod"
+    await daemonset.delete()
+    await ds_pod.delete(grace_period=0)
+
+
+def test_node_drain_sync(example_pod_spec, kubeletless_node):
+    spec = copy.deepcopy(example_pod_spec)
+    spec["spec"]["nodeName"] = kubeletless_node.name
+    pod = SyncPod(spec)
+    pod.create()
+    node = SyncNode.get(kubeletless_node.name)
+    node.drain(timeout=60, grace_period=0, force=True)
+    assert not pod.exists()
+
+
+async def test_drain_retries_a_refused_eviction(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    response = httpx.Response(429, request=httpx.Request("POST", "http://x"))
+    evict = pod.async_evict
+    calls = 0
+
+    async def refuse_once(grace_period=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise kr8s.ServerError("Too Many Requests", response=response)
+        await evict(grace_period=grace_period)
+
+    with mock.patch.object(pod, "async_evict", refuse_once):
+        with mock.patch("kr8s._objects.EVICTION_RETRY_SECONDS", 0.1):
+            await _evict_until_gone(pod, 0)
+    assert calls == 2
+    assert not await pod.exists()
+
+
+async def test_drain_leaves_a_new_pod_with_the_same_name(example_pod_spec):
+    # A PodDisruptionBudget refuses the first eviction. While drain waits to
+    # try again, the Pod goes and a new Pod takes its name, as a StatefulSet
+    # does. The budget does not select the new Pod, so only the uid
+    # precondition keeps the retry from evicting it.
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    await pod.wait("condition=Ready")
+    pdb = await PodDisruptionBudget(
+        {
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": pod.name, "namespace": pod.namespace},
+            "spec": {
+                "minAvailable": 1,
+                "selector": {"matchLabels": {"hello": "world"}},
+            },
+        }
+    )
+    await pdb.create()
+    await pdb.wait("jsonpath='{.status.currentHealthy}'=1", timeout=30)
+    replacement_spec = copy.deepcopy(example_pod_spec)
+    replacement_spec["metadata"]["labels"] = {"kr8s-test": "replacement"}
+    replacement = await Pod(replacement_spec)
+    evict = pod.async_evict
+    calls = 0
+
+    async def replace_after_refusal(grace_period=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with pytest.raises(kr8s.ServerError) as refused:
+                await evict(grace_period=grace_period)
+            old = await Pod.get(pod.name, namespace=pod.namespace)
+            await old.delete(grace_period=0)
+            await old.wait("delete", timeout=30)
+            await replacement.create()
+            raise refused.value
+        await evict(grace_period=grace_period)
+
+    try:
+        with mock.patch.object(pod, "async_evict", replace_after_refusal):
+            with mock.patch("kr8s._objects.EVICTION_RETRY_SECONDS", 0.1):
+                with anyio.fail_after(60):
+                    await _evict_until_gone(pod, 0)
+        assert calls == 2
+        await replacement.async_refresh()
+        assert "deletionTimestamp" not in replacement.metadata
+    finally:
+        await pdb.delete()
+        if await replacement.exists():
+            await replacement.delete(grace_period=0)
+
+
+async def test_drain_skips_a_pod_already_gone(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    with anyio.fail_after(10):
+        await _evict_until_gone(pod, 0)
+
+
+async def test_drain_raises_other_errors(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    response = httpx.Response(500, request=httpx.Request("POST", "http://x"))
+    failure = kr8s.ServerError("Internal Server Error", response=response)
+    with mock.patch.object(pod, "async_evict", side_effect=failure):
+        with pytest.raises(kr8s.ServerError):
+            await _evict_until_gone(pod, 0)
+
+
+def test_drain_leaves_mirror_and_daemonset_pods():
+    def pod(**metadata):
+        return Pod({"metadata": {"name": "x", "namespace": "default", **metadata}})
+
+    assert _drain_evicts(pod())
+    assert _drain_evicts(
+        pod(ownerReferences=[{"kind": "ReplicaSet", "controller": True}])
+    )
+    assert not _drain_evicts(
+        pod(ownerReferences=[{"kind": "DaemonSet", "controller": True}])
+    )
+    assert not _drain_evicts(pod(annotations={"kubernetes.io/config.mirror": "x"}))
+
+
+def test_drain_refuses_like_kubectl():
+    def pod(owners=(), volumes=(), phase="Running"):
+        return Pod(
+            {
+                "metadata": {
+                    "name": "x",
+                    "namespace": "default",
+                    "ownerReferences": list(owners),
+                },
+                "spec": {"volumes": list(volumes)},
+                "status": {"phase": phase},
+            }
+        )
+
+    managed = [{"kind": "ReplicaSet", "controller": True}]
+    scratch = [{"name": "scratch", "emptyDir": {}}]
+    assert "force=True" in _drain_refuses(pod(), False, False)
+    assert _drain_refuses(pod(), True, False) is None
+    # An owner that is not the controller does not recreate the Pod.
+    assert _drain_refuses(pod([{"kind": "ConfigMap"}]), False, False)
+    assert "delete_emptydir_data" in _drain_refuses(pod(managed, scratch), False, False)
+    assert _drain_refuses(pod(managed, scratch), False, True) is None
+    # A finished Pod holds nothing worth keeping.
+    assert _drain_refuses(pod(phase="Succeeded"), False, False) is None
+    assert _drain_refuses(pod(scratch, phase="Failed"), False, False) is None
+
+
+async def test_drain_evicts_every_pod_then_raises_the_first_error(
+    example_pod_spec, kubeletless_node
+):
+    node = kubeletless_node
+    one = await _pod_on(node, example_pod_spec, f"{node.name}-one")
+    two = await _pod_on(node, example_pod_spec, f"{node.name}-two")
+    response = httpx.Response(500, request=httpx.Request("POST", "http://x"))
+    evicted = []
+
+    async def fail_one(pod, grace_period, on_eviction):
+        if pod.name == one.name:
+            raise kr8s.ServerError("Internal Server Error", response=response)
+        await anyio.sleep(0.5)
+        evicted.append(pod.name)
+
+    with mock.patch("kr8s._objects._evict_until_gone", fail_one):
+        with pytest.raises(kr8s.ServerError, match="Internal Server Error"):
+            await node.drain(timeout=60, force=True)
+    assert evicted == [two.name]
+    for pod in (one, two):
+        await pod.delete(grace_period=0)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ConnectError("Connection refused"),
+        kr8s.APITimeoutError("Timeout while waiting for the Kubernetes API server"),
+    ],
+)
+async def test_drain_raises_a_non_server_error_as_is(
+    example_pod_spec, kubeletless_node, failure
+):
+    # A real cluster cannot fail the connection on demand.
+    node = kubeletless_node
+    pod = await _pod_on(node, example_pod_spec, f"{node.name}-one")
+    try:
+        with mock.patch.object(Pod, "async_evict", side_effect=failure):
+            with pytest.raises(type(failure)):
+                await node.drain(timeout=60, force=True)
+    finally:
+        await pod.delete(grace_period=0)
+
+
+async def test_drain_timeout_names_the_pods_left(example_pod_spec, kubeletless_node):
+    node = kubeletless_node
+    pod = await _pod_on(node, example_pod_spec, f"{node.name}-one")
+    # No kubelet runs the Pod. The eviction ignores budgets for a Pending
+    # Pod, so the Pod is marked as running.
+    await pod.patch({"status": {"phase": "Running"}}, subresource="status")
+    # The budget does not select this Pod, whose eviction fails.
+    failing_spec = copy.deepcopy(example_pod_spec)
+    failing_spec["metadata"]["labels"] = {"kr8s-test": "fails"}
+    failing = await _pod_on(node, failing_spec, f"{node.name}-fails")
+    failure = httpx.ConnectError("Connection refused")
+    evict = Pod.async_evict
+
+    async def fail_one(self, grace_period=None):
+        if self.name == failing.name:
+            raise failure
+        await evict(self, grace_period=grace_period)
+
+    pdb = await PodDisruptionBudget(
+        {
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": pod.name, "namespace": pod.namespace},
+            "spec": {
+                "minAvailable": 1,
+                "selector": {"matchLabels": {"hello": "world"}},
+            },
+        }
+    )
+    await pdb.create()
+    try:
+        await pdb.wait("jsonpath='{.status.expectedPods}'=1", timeout=30)
+        with mock.patch("kr8s._objects.EVICTION_RETRY_SECONDS", 0.1):
+            with mock.patch.object(Pod, "async_evict", fail_one):
+                with pytest.raises(TimeoutError) as e:
+                    await node.drain(timeout=3, force=True)
+        message = str(e.value)
+        assert f"{pod.namespace}/{pod.name}" in message
+        assert f"The disruption budget {pdb.name} needs" in message
+        assert f"{failing.namespace}/{failing.name} (ConnectError" in message
+        assert e.value.__cause__ is failure
+    finally:
+        await pdb.delete()
+        await pod.delete(grace_period=0)
+        await failing.delete(grace_period=0)
+
+
+async def test_drain_timeout_before_the_pods_are_listed(kubeletless_node):
+    async def hang(*args, **kwargs):
+        await anyio.sleep_forever()
+        yield
+
+    with mock.patch.object(Api, "async_get", hang):
+        with pytest.raises(TimeoutError, match="before its Pods were listed"):
+            await kubeletless_node.drain(timeout=0.1)
+
+
+async def test_drain_waits_for_the_evicted_pod_not_its_name(example_pod_spec):
+    # A StatefulSet creates a Pod with the same name as soon as the old one
+    # is gone. The drain must not wait for that one.
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    old_uid = pod.metadata.uid
+
+    async def evict_and_replace(grace_period=None):
+        old = await Pod.get(pod.name, namespace=pod.namespace)
+        await old.delete(grace_period=0)
+        await old.wait("delete", timeout=30)
+        await (await Pod(example_pod_spec)).create()
+
+    try:
+        with mock.patch.object(pod, "async_evict", evict_and_replace):
+            with anyio.fail_after(30):
+                await _evict_until_gone(pod, 0)
+        assert pod.metadata.uid != old_uid
+    finally:
+        await pod.delete(grace_period=0)
+
+
+async def test_drain_waits_while_the_evicted_pod_terminates(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    evict = mock.AsyncMock()
+    # The Pod is still there at the first look, and gone at the second.
+    refresh = mock.AsyncMock(side_effect=[None, NotFoundError])
+    with mock.patch.object(pod, "async_evict", evict):
+        with mock.patch.object(pod, "async_refresh", refresh):
+            with mock.patch("kr8s._objects.DRAIN_POLL_SECONDS", 0.1):
+                await _evict_until_gone(pod, 0)
+    assert evict.await_count == 1
+    assert refresh.await_count == 2
+
+
+def _namespace_terminating_error():
+    status = {
+        "kind": "Status",
+        "message": "namespace is being terminated",
+        "details": {"causes": [{"type": "NamespaceTerminating"}]},
+    }
+    response = httpx.Response(403, request=httpx.Request("POST", "http://x"))
+    return kr8s.ServerError(status["message"], status=status, response=response)
+
+
+@pytest.mark.parametrize("deleting, calls", [(False, 2), (True, 1)])
+async def test_drain_in_a_terminating_namespace(example_pod_spec, deleting, calls):
+    # As in kubectl: a Pod that is being deleted is only waited for, and
+    # any other Pod is evicted again until the namespace controller
+    # deletes it.
+    spec = copy.deepcopy(example_pod_spec)
+    if deleting:
+        spec["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+    pod = await Pod(spec)
+    evict = mock.AsyncMock(side_effect=[_namespace_terminating_error(), NotFoundError])
+    with mock.patch.object(pod, "async_evict", evict):
+        with mock.patch("kr8s._objects.EVICTION_RETRY_SECONDS", 0.1):
+            with anyio.fail_after(10):
+                await _evict_until_gone(pod, 0)
+    assert evict.await_count == calls
+
+
+async def test_drain_raises_other_forbidden_errors(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    response = httpx.Response(403, request=httpx.Request("POST", "http://x"))
+    forbidden = kr8s.ServerError("Forbidden", status={}, response=response)
+    with mock.patch.object(pod, "async_evict", side_effect=forbidden):
+        with pytest.raises(kr8s.ServerError, match="Forbidden"):
+            await _evict_until_gone(pod, 0)
 
 
 async def test_service_proxy():

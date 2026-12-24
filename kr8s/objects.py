@@ -192,6 +192,21 @@ class Node(APIObjectSyncMixin, _Node):
     def taint(self, key, value, *, effect):
         return as_sync_func(self.async_taint)(key, value, effect=effect)
 
+    def drain(  # type: ignore[override]
+        self,
+        timeout=None,
+        grace_period=None,
+        *,
+        force=False,
+        delete_emptydir_data=False,
+    ) -> None:
+        return as_sync_func(self.async_drain)(
+            timeout=timeout,
+            grace_period=grace_period,
+            force=force,
+            delete_emptydir_data=delete_emptydir_data,
+        )
+
 
 class PersistentVolume(APIObjectSyncMixin, _PersistentVolume):
     __doc__ = _PersistentVolume.__doc__
@@ -204,6 +219,9 @@ class PersistentVolumeClaim(APIObjectSyncMixin, _PersistentVolumeClaim):
 class Pod(APIObjectSyncMixin, _Pod):
     def ready(self) -> bool:  # type: ignore[override]
         return as_sync_func(self.async_ready)()
+
+    def evict(self, grace_period=None) -> None:  # type: ignore[override]
+        return as_sync_func(self.async_evict)(grace_period=grace_period)
 
     def logs(  # type: ignore[override]
         self,

@@ -8,7 +8,7 @@ import pathlib
 import re
 import sys
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from typing import (
     Any,
     BinaryIO,
@@ -46,6 +46,10 @@ from kr8s.portforward import LocalPortType
 from kr8s.portforward import PortForward as SyncPortForward
 
 JSONPATH_CONDITION_EXPRESSION = r"jsonpath='{(?P<expression>.*?)}'=(?P<condition>.*)"
+# kubectl drain waits 5 seconds before it tries a refused eviction again,
+# and looks every second whether an evicted Pod is gone.
+EVICTION_RETRY_SECONDS = 5
+DRAIN_POLL_SECONDS = 1
 
 
 class APIObject:
@@ -1107,6 +1111,88 @@ class Namespace(APIObject):
     namespaced = False
 
 
+def _drain_evicts(pod: APIObject) -> bool:
+    """Whether ``Node.drain`` evicts this Pod."""
+    if "kubernetes.io/config.mirror" in pod.metadata.get("annotations", {}):
+        return False
+    return not any(
+        owner.get("controller") and owner["kind"] == "DaemonSet"
+        for owner in pod.metadata.get("ownerReferences", [])
+    )
+
+
+def _drain_refuses(
+    pod: APIObject, force: bool, delete_emptydir_data: bool
+) -> str | None:
+    """Why ``Node.drain`` refuses to evict this Pod, or ``None``."""
+    if pod.raw.get("status", {}).get("phase") in ("Succeeded", "Failed"):
+        return None
+    owners = pod.metadata.get("ownerReferences", [])
+    if not force and not any(owner.get("controller") for owner in owners):
+        return "declares no controller (use force=True)"
+    volumes = pod.raw.get("spec", {}).get("volumes", [])
+    if not delete_emptydir_data and any("emptyDir" in v for v in volumes):
+        return "has emptyDir data (use delete_emptydir_data=True)"
+    return None
+
+
+def _status_causes(error: ServerError) -> list:
+    status: dict = error.status if isinstance(error.status, dict) else {}
+    return status.get("details", {}).get("causes", [])
+
+
+def _namespace_terminating(error: ServerError) -> bool:
+    if not (error.response is not None and error.response.status_code == 403):
+        return False
+    causes = _status_causes(error)
+    return any(cause.get("type") == "NamespaceTerminating" for cause in causes)
+
+
+async def _evict_until_gone(
+    pod: Pod,
+    grace_period: int | None,
+    on_eviction: Callable[[str | None], None] | None = None,
+) -> None:
+    uid = pod.metadata.get("uid")
+    while True:
+        try:
+            await pod.async_evict(grace_period=grace_period)
+            if on_eviction is not None:
+                on_eviction(None)
+            break
+        except NotFoundError:
+            return
+        except ServerError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status == 409:
+                # The uid precondition failed: the Pod is gone, and another
+                # Pod has its name.
+                return
+            refused = status == 429
+            if _namespace_terminating(e):
+                # An eviction in a namespace that is being deleted fails
+                # until the namespace controller deletes the Pod.
+                if pod.metadata.get("deletionTimestamp"):
+                    break
+            elif not refused:
+                raise
+            if on_eviction is not None:
+                # The message is generic. Its causes name the budget.
+                causes = _status_causes(e)
+                on_eviction(" ".join([str(e), *(c.get("message", "") for c in causes)]))
+            await anyio.sleep(EVICTION_RETRY_SECONDS)
+    # A controller can create a Pod with the same name at once, as a
+    # StatefulSet does, so the Pod is gone when its uid is.
+    while True:
+        try:
+            await pod.async_refresh()
+        except NotFoundError:
+            return
+        if pod.metadata.get("uid") != uid:
+            return
+        await anyio.sleep(DRAIN_POLL_SECONDS)
+
+
 class Node(APIObject):
     """A Kubernetes Node."""
 
@@ -1163,6 +1249,121 @@ class Node(APIObject):
 
         await self.async_patch({"spec": {"taints": taints}})
 
+    async def drain(
+        self,
+        timeout: int | float | None = None,
+        grace_period: int | None = None,
+        *,
+        force: bool = False,
+        delete_emptydir_data: bool = False,
+    ) -> None:
+        """Cordon the node and evict its Pods, as ``kubectl drain`` does.
+
+        DaemonSet Pods and static (mirror) Pods stay, as with ``kubectl
+        drain --ignore-daemonsets``: evicting them achieves nothing. An
+        eviction that a PodDisruptionBudget forbids is tried again every
+        5 seconds. ``drain()`` returns when every evicted Pod is gone.
+
+        Args:
+            timeout: Seconds to wait before raising ``TimeoutError``.
+                ``None`` waits with no limit.
+            grace_period: Seconds each Pod has to stop. ``None`` uses each
+                Pod's own ``terminationGracePeriodSeconds``.
+            force: Also evict Pods that no controller manages, and so no
+                controller recreates, as ``kubectl drain --force``.
+            delete_emptydir_data: Also evict Pods with ``emptyDir`` volumes,
+                whose data is lost, as ``kubectl drain --delete-emptydir-data``.
+
+        Raises:
+            ValueError: If a Pod needs ``force`` or ``delete_emptydir_data``.
+                No Pod is evicted then, and the node stays cordoned, as
+                with ``kubectl drain``.
+            ServerError, APITimeoutError, httpx.HTTPError: If an eviction
+                fails. The other evictions finish first, then the first
+                failure is raised.
+            TimeoutError: If the timeout expires. The message names each Pod
+                that is left, why its last eviction was refused, and the
+                Pods whose eviction failed. The first failure, if any, is
+                its ``__cause__``.
+        """
+        return await self.async_drain(
+            timeout=timeout,
+            grace_period=grace_period,
+            force=force,
+            delete_emptydir_data=delete_emptydir_data,
+        )
+
+    async def async_drain(
+        self,
+        timeout: int | float | None = None,
+        grace_period: int | None = None,
+        *,
+        force: bool = False,
+        delete_emptydir_data: bool = False,
+    ) -> None:
+        await self.async_cordon()
+        assert self.api
+        # The Pods not gone yet, by "namespace/name", and what their last
+        # eviction got.
+        left: dict[str, str | None] = {}
+        errors: list[Exception] = []
+        listed = False
+        with anyio.move_on_after(timeout) as scope:
+            pods = [
+                cast(Pod, pod)
+                async for pod in self.api.async_get(
+                    Pod,
+                    namespace=kr8s.ALL,
+                    field_selector={"spec.nodeName": self.name},
+                )
+                if _drain_evicts(pod)
+            ]
+            listed = True
+            refused = [
+                f"{pod.namespace}/{pod.name} {reason}"
+                for pod in pods
+                if (reason := _drain_refuses(pod, force, delete_emptydir_data))
+            ]
+            if refused:
+                raise ValueError(
+                    f"Cannot drain node {self.name}: " + "; ".join(refused)
+                )
+
+            async def evict(pod: Pod) -> None:
+                key = f"{pod.namespace}/{pod.name}"
+                left[key] = None
+
+                def on_eviction(reason: str | None) -> None:
+                    left[key] = reason or "evicted, waiting for it to go"
+
+                try:
+                    await _evict_until_gone(pod, grace_period, on_eviction)
+                # Cancellation is not an Exception, so a Pod that the
+                # timeout cuts off stays in left.
+                except Exception as e:
+                    errors.append(e)
+                    left[key] = f"{type(e).__name__}: {e}"
+                else:
+                    del left[key]
+
+            async with anyio.create_task_group() as tg:
+                for pod in pods:
+                    tg.start_soon(evict, pod)
+            if errors:
+                raise errors[0]
+        if scope.cancelled_caught:
+            if not listed:
+                raise TimeoutError(
+                    f"Timed out draining node {self.name} before its Pods were listed"
+                )
+            raise TimeoutError(
+                f"Timed out draining node {self.name}. Pods left: "
+                + ", ".join(
+                    f"{key} ({reason})" if reason else key
+                    for key, reason in left.items()
+                )
+            ) from (errors[0] if errors else None)
+
     @property
     def taints(self) -> Box:
         """Labels of the Kubernetes resource."""
@@ -1203,6 +1404,55 @@ class Pod(APIObject):
     plural = "pods"
     singular = "pod"
     namespaced = True
+
+    async def evict(self, grace_period: int | None = None) -> None:
+        """Evict this Pod, as ``kubectl drain`` does for each Pod.
+
+        An eviction deletes the Pod only if no PodDisruptionBudget forbids it.
+        It names the Pod's uid when kr8s knows it, so a new Pod that has
+        taken the name stays.
+
+        Args:
+            grace_period: Seconds the Pod has to stop. ``None`` uses the
+                Pod's own ``terminationGracePeriodSeconds``.
+
+        Raises:
+            ServerError: With status 429 if a PodDisruptionBudget forbids
+                the eviction now. Try again later. With status 409 if the
+                Pod is gone and another Pod has its name.
+            NotFoundError: If the Pod does not exist.
+        """
+        return await self.async_evict(grace_period=grace_period)
+
+    async def async_evict(self, grace_period: int | None = None) -> None:
+        eviction: dict[str, Any] = {
+            "apiVersion": "policy/v1",
+            "kind": "Eviction",
+            "metadata": {"name": self.name, "namespace": self.namespace},
+        }
+        delete_options: dict[str, Any] = {}
+        if grace_period is not None:
+            delete_options["gracePeriodSeconds"] = grace_period
+        if uid := self.metadata.get("uid"):
+            delete_options["preconditions"] = {"uid": uid}
+        if delete_options:
+            eviction["deleteOptions"] = delete_options
+        try:
+            assert self.api
+            async with self.api.call_api(
+                "POST",
+                version=self.version,
+                url=f"{self.endpoint}/{self.name}/eviction",
+                namespace=self.namespace,
+                content=json.dumps(eviction),
+            ):
+                pass
+        except ServerError as e:
+            if e.response and e.response.status_code == 404:
+                raise NotFoundError(
+                    f"Object {self.name} does not exist in {self.namespace}"
+                ) from e
+            raise
 
     async def async_ready(self) -> bool:
         """Check if the pod is ready."""
