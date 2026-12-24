@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
+import json
 import queue
 import sys
 import threading
@@ -9,6 +10,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
@@ -398,6 +400,133 @@ async def test_api_timeout() -> None:
     api.timeout = 0.00001
     with pytest.raises(APITimeoutError):
         await api.version()
+
+
+def _response(status, retry_after=None):
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    return httpx.Response(
+        status,
+        headers=headers,
+        json={"message": f"status {status}"},
+        request=httpx.Request("GET", "https://example.com"),
+    )
+
+
+async def test_retry_after_429_is_retried() -> None:
+    api = await kr8s.asyncio.api()
+    ok = httpx.Response(200, json={"items": []}, request=httpx.Request("GET", "/"))
+    request = AsyncMock(side_effect=[_response(429, "2"), ok])
+    with patch.object(api._session, "request", request):
+        with patch("anyio.sleep", AsyncMock()) as sleep:
+            async with api.call_api("GET", version="v1", url="pods") as response:
+                assert response.status_code == 200
+    assert request.await_count == 2
+    sleep.assert_awaited_once_with(2)
+
+
+@pytest.mark.parametrize("retry_after", ["0", "-1"])
+async def test_retry_after_503_is_retried(retry_after) -> None:
+    api = await kr8s.asyncio.api()
+    ok = httpx.Response(200, json={}, request=httpx.Request("GET", "/"))
+    request = AsyncMock(side_effect=[_response(503, retry_after), ok])
+    with patch.object(api._session, "request", request):
+        async with api.call_api("GET", version="v1", url="pods") as response:
+            assert response.status_code == 200
+    assert request.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "status, retry_after",
+    [
+        (503, None),
+        (429, None),
+        (429, "Wed, 21 Oct 2026 07:28:00 GMT"),
+        (429, "1_0"),
+        (429, " 1"),
+        (429, "１".encode()),
+        (409, "0"),
+    ],
+)
+async def test_retry_after_not_retried(status, retry_after) -> None:
+    api = await kr8s.asyncio.api()
+    request = AsyncMock(return_value=_response(status, retry_after))
+    with patch.object(api._session, "request", request):
+        with pytest.raises(kr8s.ServerError):
+            async with api.call_api("GET", version="v1", url="pods"):
+                pass  # pragma: no cover
+    assert request.await_count == 1
+
+
+async def test_retry_after_streamed_body_not_retried() -> None:
+    api = await kr8s.asyncio.api()
+
+    async def body():
+        yield b"{}"  # pragma: no cover
+
+    request = AsyncMock(return_value=_response(429, "0"))
+    with patch.object(api._session, "request", request):
+        with pytest.raises(kr8s.ServerError):
+            async with api.call_api("POST", version="v1", url="pods", content=body()):
+                pass  # pragma: no cover
+    assert request.await_count == 1
+
+
+async def test_retry_after_post_is_retried() -> None:
+    api = await kr8s.asyncio.api()
+    ok = httpx.Response(201, json={}, request=httpx.Request("POST", "/"))
+    request = AsyncMock(side_effect=[_response(429, "0"), ok])
+    with patch.object(api._session, "request", request):
+        async with api.call_api(
+            "POST", version="v1", url="pods", content=json.dumps({"kind": "Pod"})
+        ) as response:
+            assert response.status_code == 201
+    assert request.await_count == 2
+    assert request.await_args_list[1].kwargs["content"] == '{"kind": "Pod"}'
+
+
+async def test_retry_after_stream_is_retried() -> None:
+    api = await kr8s.asyncio.api()
+    responses = [
+        _response(429, "0"),
+        httpx.Response(200, content=b"ok", request=httpx.Request("GET", "/")),
+    ]
+    calls = 0
+
+    @asynccontextmanager
+    async def stream(**kwargs):
+        nonlocal calls
+        calls += 1
+        yield responses.pop(0)
+
+    with patch.object(api._session, "stream", stream):
+        async with api.call_api(
+            "GET", version="v1", url="pods", stream=True
+        ) as response:
+            assert response.status_code == 200
+    assert calls == 2
+
+
+async def test_retry_after_error_in_caller_block_not_retried() -> None:
+    api = await kr8s.asyncio.api()
+    ok = httpx.Response(201, json={}, request=httpx.Request("POST", "/"))
+    request = AsyncMock(return_value=ok)
+    with patch.object(api._session, "request", request):
+        with pytest.raises(kr8s.ServerError, match="status 429"):
+            async with api.call_api("POST", version="v1", url="pods", content="{}"):
+                _response(429, "0").raise_for_status()
+    assert request.await_count == 1
+
+
+async def test_retry_after_gives_up() -> None:
+    from kr8s._api import MAX_RETRY_AFTER_ATTEMPTS
+
+    api = await kr8s.asyncio.api()
+    request = AsyncMock(return_value=_response(429, "0"))
+    with patch.object(api._session, "request", request):
+        with pytest.raises(kr8s.ServerError, match="status 429"):
+            async with api.call_api("GET", version="v1", url="pods"):
+                pass  # pragma: no cover
+    assert request.await_count == MAX_RETRY_AFTER_ATTEMPTS + 1
 
 
 async def test_lookup_kind():

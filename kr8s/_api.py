@@ -7,6 +7,7 @@ import contextlib
 import copy
 import json
 import logging
+import re
 import ssl
 import sys
 import threading
@@ -44,8 +45,24 @@ if sys.version_info < (3, 11):
     from exceptiongroup import BaseExceptionGroup
 
 ALL = "all"
+# client-go retries a 429 or 5xx with a Retry-After header up to 10 times.
+# The timeout applies per attempt, so a call can wait 10 x Retry-After longer.
+# A call with raise_for_status=False (e.g. exists()) is not retried.
+MAX_RETRY_AFTER_ATTEMPTS = 10
 logger = logging.getLogger(__name__)
 _HTTPX_WS_VERSION = parse_version(metadata_version("httpx-ws"))
+# Go's strconv.Atoi: ASCII digits with an optional sign, no HTTP-date.
+_RETRY_AFTER_SECONDS = re.compile(r"[+-]?[0-9]+")
+
+
+def _retry_after_seconds(response: httpx.Response) -> int | None:
+    """Return the seconds a 429 or 5xx response asks the client to wait, if any."""
+    if response.status_code != 429 and response.status_code < 500:
+        return None
+    value = response.headers.get("Retry-After", "")
+    if not _RETRY_AFTER_SECONDS.fullmatch(value):
+        return None
+    return max(int(value), 0)
 
 
 @contextmanager
@@ -180,9 +197,16 @@ class Api:
         kwargs.update(url=url, method=method)
         if self.auth.tls_server_name:
             kwargs["extensions"] = {"sni_hostname": self.auth.tls_server_name}
+        # A streamed body or a file upload cannot be sent a second time.
+        can_resend = (
+            isinstance(kwargs.get("content"), (str, bytes, type(None)))
+            and "files" not in kwargs
+        )
+        retry_after_attempts = 0
         auth_attempts = 0
         ssl_attempts = 0
         while True:
+            yielded = False
             try:
                 if stream:
                     assert self._session
@@ -192,12 +216,14 @@ class Api:
                             # https://github.com/encode/httpx/discussions/1856#discussioncomment-1316674
                             await response.aread()
                             response.raise_for_status()
+                        yielded = True
                         yield response
                 else:
                     assert self._session
                     response = await self._session.request(**kwargs)
                     if raise_for_status:
                         response.raise_for_status()
+                    yielded = True
                     yield response
             except httpx.HTTPStatusError as e:
                 # If we get a 401 or 403 our credentials may have expired so we
@@ -211,6 +237,19 @@ class Api:
                     await self._create_session()
                     continue
                 else:
+                    retry_after = _retry_after_seconds(e.response)
+                    if (
+                        retry_after is not None
+                        and not yielded
+                        and can_resend
+                        and retry_after_attempts < MAX_RETRY_AFTER_ATTEMPTS
+                    ):
+                        retry_after_attempts += 1
+                        logger.debug(
+                            f"{e.response.status_code} with Retry-After {retry_after}s, retry {retry_after_attempts}"
+                        )
+                        await anyio.sleep(retry_after)
+                        continue
                     if e.response.status_code >= 400 and e.response.status_code < 500:
                         try:
                             error = e.response.json()
