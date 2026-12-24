@@ -583,6 +583,30 @@ def test_pod_label_sync(example_pod_spec):
     pod.delete()
 
 
+async def test_pod_remove_absent_label(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    try:
+        await pod.remove_label("absent")
+        assert "hello" in pod.labels
+        await pod.remove_label("hello", "absent")
+        assert "hello" not in pod.labels
+    finally:
+        await pod.delete()
+
+
+async def test_pod_remove_label_without_labels(example_pod_spec):
+    del example_pod_spec["metadata"]["labels"]
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    try:
+        assert "labels" not in pod.raw["metadata"]
+        await pod.remove_label("absent")
+        assert not pod.labels
+    finally:
+        await pod.delete()
+
+
 def test_pod_watch_sync(example_pod_spec):
     pod = SyncPod(example_pod_spec)
     pod.create()

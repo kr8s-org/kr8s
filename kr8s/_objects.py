@@ -34,7 +34,6 @@ from kr8s._async_utils import as_sync_func, as_sync_generator
 from kr8s._data_utils import (
     dict_to_selector,
     dot_to_nested_dict,
-    escape_rfc6901,
     list_dict_unpack,
     xdict,
 )
@@ -759,11 +758,10 @@ class APIObject:
         if not labels:
             raise ValueError("No labels provided")
 
-        operations = [
-            {"op": "remove", "path": "/metadata/labels/" + escape_rfc6901(label)}
-            for label in labels
-        ]
-        await self.async_patch(operations, type="json")
+        # A merge patch skips an absent label; a JSON patch remove fails with 422.
+        await self.async_patch(
+            {"metadata": {"labels": {label: None for label in labels}}}
+        )
 
     def keys(self) -> list:
         """Return the keys of this object."""
