@@ -403,6 +403,7 @@ async def test_api_timeout() -> None:
 
 async def test_get_retried_after_dropped_connection() -> None:
     api = await kr8s.asyncio.api()
+    assert api._session
     send = api._session.request
     calls = 0
 
@@ -441,6 +442,7 @@ async def test_post_not_retried_after_dropped_connection() -> None:
 
 async def test_error_in_caller_block_not_retried() -> None:
     api = await kr8s.asyncio.api()
+    assert api._session
     send = AsyncMock(wraps=api._session.request)
     with patch.object(api._session, "request", send):
         with pytest.raises(httpx.ReadError):
