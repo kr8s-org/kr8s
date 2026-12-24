@@ -829,7 +829,7 @@ async def test_pod_logs_default_container(example_pod_spec):
                 await anyio.sleep(0.1)
             for name in ("first", "second"):
                 while not [line async for line in pod.logs(container=name)]:
-                    await anyio.sleep(0.1)
+                    await anyio.sleep(0.1)  # pragma: no cover
         assert [line async for line in pod.logs()] == ["first"]
         assert [line async for line in pod.logs(container="second")] == ["second"]
         unloaded = await Pod(pod.name, namespace=pod.namespace)
