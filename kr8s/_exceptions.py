@@ -10,6 +10,10 @@ class NotFoundError(Exception):
     """Unable to find the requested resource."""
 
 
+class TaintNotFoundError(NotFoundError):
+    """Unable to find the taint to remove from a node."""
+
+
 class ConnectionClosedError(Exception):
     """A connection has been closed."""
 

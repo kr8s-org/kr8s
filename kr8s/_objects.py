@@ -38,7 +38,7 @@ from kr8s._data_utils import (
     list_dict_unpack,
     xdict,
 )
-from kr8s._exceptions import NotFoundError, ServerError
+from kr8s._exceptions import NotFoundError, ServerError, TaintNotFoundError
 from kr8s._exec import CompletedExec, Exec
 from kr8s._types import SpecType, SupportsKeysAndGetItem
 from kr8s.asyncio.portforward import PortForward as AsyncPortForward
@@ -1122,7 +1122,7 @@ def _edit_taints(
             t for t in taints if not (t["key"] == key and effect in ("", t["effect"]))
         ]
         if len(kept) == len(taints):
-            raise NotFoundError(
+            raise TaintNotFoundError(
                 f"Unable to find taint with key: {key}"
                 + (f" and effect: {effect}" if effect else "")
             )
@@ -1197,7 +1197,9 @@ class Node(APIObject):
         Raises:
             ValueError: If the node already has a taint with this key and
                 effect, and ``overwrite`` is ``False``.
-            NotFoundError: If no taint matches the one to remove.
+            TaintNotFoundError: If no taint matches the one to remove. It is
+                a subclass of ``NotFoundError``.
+            NotFoundError: If the node does not exist.
 
         Example:
             >>> node.taint("dedicated", "gpu", effect="NoSchedule")

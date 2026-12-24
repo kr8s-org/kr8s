@@ -30,6 +30,7 @@ from ._exceptions import (
     ExecError,
     NotFoundError,
     ServerError,
+    TaintNotFoundError,
 )
 from ._objects import APIObject
 from ._types import PathType
@@ -280,6 +281,7 @@ __all__ = [
     "ExecError",
     "NotFoundError",
     "ServerError",
+    "TaintNotFoundError",
     "KUBERNETES_MINIMUM_SUPPORTED_VERSION",
     "KUBERNETES_MAXIMUM_SUPPORTED_VERSION",
 ]

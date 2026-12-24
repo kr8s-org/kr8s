@@ -19,7 +19,7 @@ import yaml
 import kr8s
 from kr8s._api import Api
 from kr8s._async_utils import anext
-from kr8s._exceptions import NotFoundError
+from kr8s._exceptions import NotFoundError, TaintNotFoundError
 from kr8s._exec import CompletedExec, ExecError
 from kr8s._objects import TAINT_ATTEMPTS
 from kr8s.asyncio.objects import (
@@ -823,14 +823,25 @@ async def test_node_taint_like_kubectl():
         # "effect-" removes that effect only, "-" every effect of the key.
         await node.taint(key, effect="NoSchedule-")
         assert _own_taints(node, key) == [("PreferNoSchedule", "two")]
-        with pytest.raises(NotFoundError, match="effect: NoSchedule"):
+        with pytest.raises(TaintNotFoundError, match="effect: NoSchedule"):
             await node.taint(key, effect="NoSchedule-")
         await node.taint(key, effect="NoSchedule")
         await node.taint(key, effect="-")
         assert _own_taints(node, key) == []
-    finally:
-        with suppress(NotFoundError):
+        with pytest.raises(TaintNotFoundError):
             await node.taint(key, effect="-")
+    finally:
+        with suppress(TaintNotFoundError):
+            await node.taint(key, effect="-")
+
+
+async def test_node_taint_missing_node():
+    node = await Node({"metadata": {"name": f"kr8s-missing-{uuid.uuid4().hex[:10]}"}})
+    # A missing node is not a missing taint, so a caller that ignores
+    # TaintNotFoundError still sees it.
+    with pytest.raises(NotFoundError) as excinfo:
+        await node.taint("kr8s.test/missing", effect="-")
+    assert not isinstance(excinfo.value, TaintNotFoundError)
 
 
 def test_node_taint_sync():
@@ -844,7 +855,7 @@ def test_node_taint_sync():
         node.taint(key, effect="-")
         assert _own_taints(node, key) == []
     finally:
-        with suppress(NotFoundError):
+        with suppress(TaintNotFoundError):
             node.taint(key, effect="-")
 
 
@@ -872,7 +883,7 @@ async def test_node_taint_keeps_a_concurrent_taint():
         assert _own_taints(node, f"{key}-other") == [("PreferNoSchedule", None)]
     finally:
         for k in (key, f"{key}-other"):
-            with suppress(NotFoundError):
+            with suppress(TaintNotFoundError):
                 await node.taint(k, effect="-")
 
 
