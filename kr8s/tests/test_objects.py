@@ -5,9 +5,10 @@ import datetime
 import inspect
 import pathlib
 import platform
+import socket
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from unittest import mock
 
 import anyio
@@ -878,6 +879,50 @@ async def test_service_port_forward_context_manager(nginx_service):
             assert resp.status_code == 404
 
 
+async def test_service_port_forward_closes_open_connections(nginx_service):
+    client = None
+    try:
+        async with nginx_service.portforward(80, local_port=None) as port:
+            client = await anyio.connect_tcp("127.0.0.1", port)
+            await client.send(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            response = b""
+            while b"\r\n\r\n" not in response:
+                response += await client.receive()
+            assert response.startswith(b"HTTP/1.1 200")
+            # nginx keeps the connection alive, so the client stays connected on exit.
+            start = time.monotonic()
+        assert time.monotonic() - start < 5
+        with anyio.fail_after(5), pytest.raises(anyio.EndOfStream):
+            await client.receive()
+    finally:
+        if client is not None:
+            await client.aclose()
+
+
+def test_service_port_forward_closes_open_connections_sync(nginx_service):
+    nginx_service = SyncService.get(
+        nginx_service.name, namespace=nginx_service.namespace
+    )
+    client = None
+    try:
+        with nginx_service.portforward(80, local_port=None) as port:
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            client.sendall(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            response = b""
+            while b"\r\n\r\n" not in response:
+                chunk = client.recv(65536)
+                assert chunk
+                response += chunk
+            assert response.startswith(b"HTTP/1.1 200")
+            # nginx keeps the connection alive, so the client stays connected on exit.
+            start = time.monotonic()
+        assert time.monotonic() - start < 5
+        assert client.recv(65536) == b""
+    finally:
+        if client is not None:
+            client.close()
+
+
 async def test_service_port_forward_start_stop(nginx_service):
     pf = nginx_service.portforward(80, local_port=None)
     assert pf._bg_task is None
@@ -923,6 +968,63 @@ async def test_multiple_bind_addresses_port_forward(nginx_service):
 
     # Stop the port forwarding
     await pf.stop()
+
+
+@pytest.mark.skipif(
+    "macOS" in platform.platform(),
+    reason="Only 127.0.0.1 is bound by default on macOS, see https://github.com/kr8s-org/kr8s/issues/380",
+)
+async def test_port_forward_closes_every_bind_address():
+    def bound(port):
+        listening = []
+        for address in addresses:
+            with socket.socket() as probe:
+                probe.settimeout(5)
+                if probe.connect_ex((address, port)) == 0:
+                    listening.append(address)
+        return listening
+
+    addresses = ["127.0.0.1", "127.0.0.2"]
+    # _run only binds local listeners; it never contacts the Pod.
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto", address=addresses)
+
+    async with pf._run() as port:
+        assert bound(port) == addresses
+
+    assert bound(port) == []
+    assert pf.servers == []
+
+
+async def test_port_forward_aborts_client_that_stops_reading():
+    class FloodWebsocket:
+        async def send_bytes(self, data):
+            pass  # pragma: no cover
+
+        async def receive_bytes(self):
+            await anyio.sleep(0)
+            return b"\x00" + b"x" * 1024 * 1024
+
+    @asynccontextmanager
+    async def connect_websocket():
+        yield FloodWebsocket()
+
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto")
+    client = None
+    try:
+        with mock.patch.object(pf, "_connect_websocket", connect_websocket):
+            with anyio.fail_after(5):
+                async with pf as port:
+                    client = await anyio.connect_tcp("127.0.0.1", port)
+                    # The client never reads, so the forward cannot flush its buffer.
+                    while not any(
+                        w.transport.get_write_buffer_size() for w in pf._writers
+                    ):
+                        await anyio.sleep(0.01)
+    finally:
+        if client is not None:
+            await client.aclose()
 
 
 async def test_scalable_dot_notation():

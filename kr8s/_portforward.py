@@ -119,6 +119,8 @@ class PortForward:
         self.pod = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: list[asyncio.Task] = []
+        self._writers: set[asyncio.StreamWriter] = set()
+        self._closing = False
         self._run_task = None
         self._bg_future: asyncio.Future | None = None
         self._bg_task: asyncio.Task | None = None
@@ -184,6 +186,7 @@ class PortForward:
         if self.local_port == 0:
             self.local_port = self._find_available_port()
 
+        self._closing = False
         for address in self.address:
             server = await asyncio.start_server(
                 self._sync_sockets, port=self.local_port, host=address
@@ -196,11 +199,18 @@ class PortForward:
             yield self.local_port
 
         finally:
-            # Ensure all servers are closed properly
-            for server in self.servers:
+            self._closing = True
+            # Close every listener before waiting on any.
+            servers, self.servers = self.servers, []
+            for server in servers:
                 server.close()
+            # From Python 3.12.1 wait_closed() waits for every client connection.
+            # Abort them: close() would wait to flush data to a client that may
+            # never read it.
+            for writer in list(self._writers):
+                writer.transport.abort()
+            for server in servers:
                 await server.wait_closed()
-                self.servers.remove(server)
 
     async def _select_pod(self) -> APIObject:
         """Select a Pod to forward to."""
@@ -255,6 +265,11 @@ class PortForward:
 
     async def _sync_sockets(self, reader, writer) -> None:
         """Start two tasks to copy bytes from tcp=>websocket and websocket=>tcp."""
+        if self._closing:  # pragma: no cover
+            # Accepted just before the listeners closed, so the stop missed it.
+            writer.transport.abort()
+            return
+        self._writers.add(writer)
         try:
             async with self._connect_websocket() as ws:
                 with suppress(ConnectionClosedError, httpx_ws.WebSocketDisconnect):
@@ -262,6 +277,7 @@ class PortForward:
                         tg.start_soon(self._tcp_to_ws, ws, reader)
                         tg.start_soon(self._ws_to_tcp, ws, writer)
         finally:
+            self._writers.discard(writer)
             writer.close()
 
     async def _tcp_to_ws(self, ws, reader) -> None:
