@@ -1034,6 +1034,12 @@ async def test_objects_from_files_json_stream(tmp_path):
     assert isinstance(obj, ConfigMap)
     assert obj.name == "c"
 
+    # After two JSON values the stream is JSON, so a bad value raises.
+    manifest = tmp_path / "bad.json"
+    manifest.write_text(json.dumps(cm("d")) + json.dumps(cm("e")) + "{name: f}")
+    with pytest.raises(json.JSONDecodeError):
+        await objects_from_files(manifest)
+
 
 async def test_objects_from_files_list(tmp_path):
     def cm(name):
