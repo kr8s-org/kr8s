@@ -389,7 +389,7 @@ class Api:
             resources = await self.async_api_resources_uncached()
         else:
             resources = await self.async_api_resources()
-        kind, group, version = parse_kind(kind)
+        name, group, version = parse_kind(kind)
         if group:
             # Like kubectl's RESTMapper, try an exact group before a group prefix.
             resources = sorted(
@@ -404,10 +404,10 @@ class Api:
             else:
                 api_matches = resource_group.startswith(group)
             if api_matches and (
-                kind == resource["name"]
-                or kind == resource["kind"]
-                or kind == resource["singularName"]
-                or ("shortNames" in resource and kind in resource["shortNames"])
+                name == resource["name"]
+                or name == resource["kind"]
+                or name == resource["singularName"]
+                or ("shortNames" in resource and name in resource["shortNames"])
             ):
                 if "/" in resource["version"]:
                     return (

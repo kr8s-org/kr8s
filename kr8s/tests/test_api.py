@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
 import queue
+import re
 import sys
 import threading
 import warnings
@@ -502,6 +503,51 @@ async def test_lookup_kind_matches_group_and_version_exactly(lookup, expected):
         with patch.object(api, "async_api_resources_uncached", resources):
             kind, _, _ = await api.lookup_kind(lookup)
     assert kind.split(".", 1)[1] == expected
+
+
+@pytest.mark.parametrize(
+    "lookup,expected",
+    [
+        ("networkpolicies.projectcalico.org", "networkpolicy.projectcalico.org/v3"),
+        ("networkpolicies.example.com", None),
+        ("networkpolicies.networking.k8s.io/v2", None),
+        ("networkpolicies.v1", None),
+    ],
+)
+async def test_lookup_kind_cache_miss_keeps_group_and_version(lookup, expected):
+    api = await kr8s.asyncio.api()
+    cached = [
+        _discovered(
+            "networking.k8s.io/v1", "networkpolicies", "networkpolicy", "NetworkPolicy"
+        )
+    ]
+    uncached = cached + [
+        _discovered(
+            "projectcalico.org/v3", "networkpolicies", "networkpolicy", "NetworkPolicy"
+        )
+    ]
+    with patch.object(api, "async_api_resources", AsyncMock(return_value=cached)):
+        with patch.object(
+            api, "async_api_resources_uncached", AsyncMock(return_value=uncached)
+        ):
+            if expected is None:
+                with pytest.raises(
+                    ValueError, match=re.escape(f"Kind {lookup} not found")
+                ):
+                    await api.lookup_kind(lookup)
+            else:
+                kind, _, _ = await api.lookup_kind(lookup)
+                assert kind == expected
+
+
+# Like kubectl, "pods.v1" names the group "v1", not the version.
+@pytest.mark.parametrize(
+    "lookup", ["pods.v1", "deployments.extensions", "deployments.apps/v1beta1"]
+)
+async def test_lookup_kind_rejects_unknown_group_or_version(lookup):
+    api = await kr8s.asyncio.api()
+    with pytest.raises(ValueError, match=re.escape(f"Kind {lookup} not found")):
+        await api.lookup_kind(lookup)
 
 
 async def test_nonexisting_resource_type():
