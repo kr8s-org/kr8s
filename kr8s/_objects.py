@@ -299,7 +299,13 @@ class APIObject:
                             cls,
                             name,
                             namespace=namespace,
-                            field_selector={"metadata.name": name},
+                            # No synthetic metadata.name field_selector here:
+                            # api.async_get narrows by name itself, and a
+                            # selector would force the collection (list)
+                            # path, requiring the RBAC list verb (#680).
+                            # Only selectors the caller asked for are passed.
+                            label_selector=label_selector,
+                            field_selector=field_selector,
                             **kwargs,
                         )
                     ]

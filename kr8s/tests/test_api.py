@@ -6,21 +6,23 @@ import sys
 import threading
 import warnings
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
 import kr8s
 import kr8s.asyncio
+from kr8s._api import Api
 from kr8s._async_utils import anext
 from kr8s._constants import (
     KUBERNETES_MAXIMUM_SUPPORTED_VERSION,
     KUBERNETES_MINIMUM_SUPPORTED_VERSION,
 )
-from kr8s._exceptions import APITimeoutError, ExecError
-from kr8s.asyncio.objects import Pod, Service, Table
+from kr8s._exceptions import APITimeoutError, ExecError, ServerError
+from kr8s.asyncio.objects import DaemonSet, Pod, Service, Table
 from kr8s.objects import Pod as SyncPod
 from kr8s.objects import Service as SyncService
 
@@ -220,6 +222,28 @@ async def test_get_pods(namespace) -> None:
     assert isinstance(pods, list)
     assert len(pods) > 0
     assert isinstance(pods[0], Pod)
+
+
+async def test_get_by_name_does_not_need_list(
+    example_pod_spec, ns, get_only_serviceaccount
+) -> None:
+    """Getting one Pod by name must ask for `get`, not `list`.
+
+    The `pytest-get-only` service account is granted `get` on Pods and
+    nothing else. See https://github.com/kr8s-org/kr8s/issues/680.
+    """
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    api = await kr8s.asyncio.api(
+        serviceaccount=get_only_serviceaccount, kubeconfig="/no/file/here"
+    )
+    assert (await Pod.get(pod.name, namespace=ns, api=api)).name == pod.name
+    [found] = [p async for p in api.get("pods", pod.name, namespace=ns)]
+    assert isinstance(found, Pod)
+    assert found.name == pod.name
+    with pytest.raises(kr8s.ServerError):
+        [p async for p in api.get("pods", namespace=ns)]
+    assert [p async for p in api.get("pods", "does-not-exist", namespace=ns)] == []
 
 
 async def test_get_custom_resouces(example_crd) -> None:
@@ -683,3 +707,134 @@ async def test_list_raw() -> None:
     assert isinstance(pods[0], dict)
     assert "metadata" in pods[0]
     assert not isinstance(pods[0], Pod)
+
+
+def _mock_api(captured, response=None, error=None):
+    api = object.__new__(Api)
+    api.auth = Mock()
+    api.auth.namespace = "default"
+
+    @asynccontextmanager
+    async def fake_call_api(**kwargs):
+        captured.update(kwargs)
+        if error is not None:
+            raise error
+        yield response
+
+    api.call_api = fake_call_api
+    return api
+
+
+async def test_named_get_uses_direct_endpoint():
+    """Named get must GET endpoint/<name>, not list+fieldSelector (#680)."""
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {"name": "my-ds", "namespace": "default"},
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resources = [
+        resource
+        async for resource in api.async_get(DaemonSet, "my-ds", namespace="default")
+    ]
+    assert len(resources) == 1
+    assert resources[0].name == "my-ds"
+    assert captured["url"] == "daemonsets/my-ds"
+    assert not captured.get("params")
+
+
+async def test_named_get_404_yields_nothing():
+    """Direct named get preserves old behaviour: 404 yields no resources."""
+    captured = {}
+    error = ServerError(
+        "not found",
+        response=httpx.Response(404, json={"message": "not found"}),
+    )
+    api = _mock_api(captured, error=error)
+    resources = [
+        resource
+        async for resource in api.async_get(DaemonSet, "missing", namespace="default")
+    ]
+    assert resources == []
+    assert captured["url"] == "daemonsets/missing"
+
+
+async def test_named_get_with_selector_uses_collection():
+    """Named get combined with a selector keeps the collection path."""
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSetList",
+        "metadata": {},
+        "items": [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "metadata": {"name": "my-ds", "namespace": "default"},
+            }
+        ],
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resources = [
+        resource
+        async for resource in api.async_get(
+            DaemonSet,
+            "my-ds",
+            namespace="default",
+            label_selector={"app": "my-ds"},
+        )
+    ]
+    assert len(resources) == 1
+    assert captured["url"] == "daemonsets"
+    assert captured["params"]["labelSelector"] == "app=my-ds"
+    assert captured["params"]["fieldSelector"].startswith("metadata.name=my-ds")
+
+
+async def test_daemonset_get_name_uses_direct_endpoint():
+    """DaemonSet.get(name) must GET daemonsets/<name>, not list (#680).
+
+    Regression test for the review on #783: APIObject.async_get used to pass
+    field_selector={"metadata.name": name}, which forced the collection
+    (list) path even though api.async_get could do a direct GET.
+    """
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {"name": "my-ds", "namespace": "default"},
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resource = await DaemonSet.get("my-ds", namespace="default", api=api)
+    assert resource.name == "my-ds"
+    assert captured["method"] == "GET"
+    assert captured["url"] == "daemonsets/my-ds"
+    assert captured["namespace"] == "default"
+    assert not captured.get("params")
+    assert "fieldSelector" not in (captured.get("params") or {})
+
+
+async def test_daemonset_get_all_namespaces_uses_collection():
+    """DaemonSet.get(name, namespace=kr8s.ALL) stays on the collection.
+
+    A namespaced kind has no single URL across all namespaces, so this case
+    must keep listing with a metadata.name fieldSelector.
+    """
+    captured = {}
+    payload = {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSetList",
+        "metadata": {},
+        "items": [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "metadata": {"name": "my-ds", "namespace": "other"},
+            }
+        ],
+    }
+    api = _mock_api(captured, response=httpx.Response(200, json=payload))
+    resource = await DaemonSet.get("my-ds", namespace=kr8s.ALL, api=api)
+    assert resource.name == "my-ds"
+    assert captured["url"] == "daemonsets"
+    assert captured["params"]["fieldSelector"].startswith("metadata.name=my-ds")

@@ -426,6 +426,7 @@ class Api:
         params: dict | None = None,
         watch: bool = False,
         allow_unknown_type: bool = True,
+        name: str | None = None,
         **kwargs,
     ) -> AsyncGenerator[tuple[type[APIObject], httpx.Response]]:
         """Get a Kubernetes resource."""
@@ -477,7 +478,7 @@ class Api:
         params = params or None
         async with self.call_api(
             method="GET",
-            url=obj_cls.endpoint,
+            url=f"{obj_cls.endpoint}/{name}" if name else obj_cls.endpoint,
             version=obj_cls.version,
             namespace=namespace if obj_cls.namespaced else None,
             params=params,
@@ -565,6 +566,36 @@ class Api:
         raw: bool = False,
         **kwargs,
     ) -> AsyncGenerator[APIObject | dict]:
+        # Named get with no selectors: direct GET endpoint/<name> so only
+        # the RBAC verb "get" is required, not "list" (#680). Selector and
+        # as_object/Table requests keep the collection path below, as does
+        # namespace=ALL: a namespaced kind has no single URL across all
+        # namespaces, so that case must list with metadata.name=<name>.
+        direct = (
+            bool(name)
+            and not label_selector
+            and not field_selector
+            and not as_object
+            and namespace is not ALL
+        )
+        if direct:
+            try:
+                async with self.async_get_kind(
+                    kind,
+                    name=name,
+                    namespace=namespace,
+                    allow_unknown_type=allow_unknown_type,
+                    **kwargs,
+                ) as (obj_cls, response):
+                    data = response.json()
+            except ServerError as e:
+                # Preserve old named-get behaviour: a missing object yields
+                # nothing; APIObject.async_get retries then NotFoundError.
+                if e.response is not None and e.response.status_code == 404:
+                    return
+                raise
+            yield data if raw else obj_cls(data, api=self)
+            return
 
         if name is not None:
             # Normalized field_selector to a string
