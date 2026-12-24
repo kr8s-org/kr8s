@@ -756,6 +756,20 @@ async def test_deployment_scale(example_deployment_spec):
     await deployment.delete()
 
 
+async def test_deployment_scale_requires_replicas(example_deployment_spec):
+    example_deployment_spec["spec"]["replicas"] = 2
+    deployment = await Deployment(example_deployment_spec)
+    await deployment.create()
+    try:
+        with anyio.fail_after(5):
+            with pytest.raises(ValueError, match="No replicas provided"):
+                await deployment.scale()
+        await deployment.refresh()
+        assert deployment.replicas == 2
+    finally:
+        await deployment.delete()
+
+
 async def test_node():
     api = await kr8s.asyncio.api()
     nodes = [node async for node in api.get("nodes")]

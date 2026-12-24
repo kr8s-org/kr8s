@@ -486,13 +486,38 @@ class APIObject:
             raise e
 
     async def scale(self, replicas: int | None = None) -> None:
-        """Scale this object in Kubernetes."""
+        """Scale this object in Kubernetes.
+
+        Args:
+            replicas: The number of replicas to scale to.
+
+        Raises:
+            NotImplementedError: If the object is not scalable.
+            ValueError: If replicas is not provided.
+            NotFoundError: If the object does not exist in Kubernetes.
+
+        Example:
+            >>> from kr8s.objects import Deployment
+            >>> deployment = Deployment.get("my-deployment")
+            >>> deployment.scale(3)
+        """
         return await self.async_scale(replicas=replicas)
 
     async def async_scale(self, replicas: int | None = None) -> None:
-        """Scale this object in Kubernetes."""
+        """Scale this object in Kubernetes.
+
+        Args:
+            replicas: The number of replicas to scale to.
+
+        Raises:
+            NotImplementedError: If the object is not scalable.
+            ValueError: If replicas is not provided.
+            NotFoundError: If the object does not exist in Kubernetes.
+        """
         if not self.scalable:
             raise NotImplementedError(f"{self.kind} is not scalable")
+        if replicas is None:
+            raise ValueError("No replicas provided")
         await self.async_exists(ensure=True)
         await self.async_patch(
             {"spec": dot_to_nested_dict(self.scalable_spec, replicas)}
