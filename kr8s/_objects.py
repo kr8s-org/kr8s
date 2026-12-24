@@ -519,6 +519,27 @@ class APIObject:
         if replicas is None:
             raise ValueError("No replicas provided")
         await self.async_exists(ensure=True)
+        try:
+            # Like kubectl scale, patch the scale subresource. It has its own RBAC
+            # and knows where a custom resource keeps its replica count.
+            assert self.api
+            async with self.api.call_api(
+                "PATCH",
+                version=self.version,
+                url=f"{self.endpoint}/{self.name}/scale",
+                namespace=self.namespace,
+                content=json.dumps({"spec": {"replicas": replicas}}),
+                headers={"Content-Type": "application/merge-patch+json"},
+            ):
+                pass
+        except ServerError as e:
+            # A 404 means the resource has no scale subresource (e.g. a Job), or the
+            # object is gone. In the second case the patch below raises NotFoundError.
+            if not (e.response and e.response.status_code == 404):
+                raise e
+        else:
+            await self.async_refresh()
+            return
         await self.async_patch(
             {"spec": dot_to_nested_dict(self.scalable_spec, replicas)}
         )
