@@ -8,6 +8,7 @@ import pathlib
 import re
 import sys
 import time
+import warnings
 from collections.abc import AsyncGenerator, Generator
 from typing import (
     Any,
@@ -1223,6 +1224,18 @@ class Pod(APIObject):
         """Check if the pod is ready."""
         return await self.async_ready()
 
+    def _default_container(self) -> str:
+        """Name of the container to use when the caller names none.
+
+        Like kubectl, this is the container named by the
+        ``kubectl.kubernetes.io/default-container`` annotation, or else the
+        first container in the Pod.
+        """
+        return (
+            self.annotations.get("kubectl.kubernetes.io/default-container")
+            or self.spec.containers[0].name
+        )
+
     async def logs(
         self,
         container=None,
@@ -1267,7 +1280,9 @@ class Pod(APIObject):
 
         Args:
             container:
-                The container to get logs from. Defaults to the first container in the Pod.
+                The container to get logs from. Defaults to the container named by the
+                ``kubectl.kubernetes.io/default-container`` annotation, or else the
+                first container in the Pod.
             pretty:
                 If True, return pretty logs. Defaults to False.
             previous:
@@ -1315,7 +1330,19 @@ class Pod(APIObject):
         if container is None:
             if "spec" not in self.raw:
                 await self.async_refresh()
-            container = self.spec.containers[0].name
+            container = self._default_container()
+            names = [
+                c.name
+                for key in ("containers", "initContainers", "ephemeralContainers")
+                for c in self.spec.get(key, [])
+            ]
+            if container not in names:
+                warnings.warn(
+                    f"Default container {container} not found in Pod {self.name}",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                container = self.spec.containers[0].name
         if container is not None:
             params["container"] = container
         if pretty is not None:
@@ -1416,7 +1443,7 @@ class Pod(APIObject):
         ex = Exec(
             self,
             command,
-            container=container,
+            container=container or self._default_container(),
             stdout=stdout,
             stderr=stderr,
             stdin=stdin,
@@ -1448,7 +1475,9 @@ class Pod(APIObject):
             command:
                 Command to execute.
             container:
-                Container to execute the command in.
+                Container to execute the command in. Defaults to the container named by
+                the ``kubectl.kubernetes.io/default-container`` annotation, or else the
+                first container in the Pod.
             stdin:
                 If set, read stdin to the container.
             stdout:
