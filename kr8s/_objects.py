@@ -1285,7 +1285,8 @@ class Pod(APIObject):
             follow:
                 If True, follow the logs until the timeout is reached. Defaults to False.
             timeout:
-                If following timeout after this many seconds. Set to None to disable timeout.
+                When following, stop after this many seconds in total and end the generator without an error.
+                Set to None to follow until the Pod stops.
 
         Returns:
             An async generator yielding log lines.
@@ -1329,19 +1330,31 @@ class Pod(APIObject):
         if limit_bytes is not None:
             params["limitBytes"] = int(limit_bytes)
 
-        with contextlib.suppress(httpx.ReadTimeout):
-            assert self.api
-            async with self.api.call_api(
-                "GET",
-                version=self.version,
-                url=f"{self.endpoint}/{self.name}/log",
-                namespace=self.namespace,
-                params=params,
-                stream=True,
-                timeout=timeout,
-            ) as resp:
-                async for line in resp.aiter_lines():
-                    yield line
+        deadline = float("inf")
+        if follow and timeout is not None:
+            deadline = anyio.current_time() + timeout
+        assert self.api
+        async with self.api.call_api(
+            "GET",
+            version=self.version,
+            url=f"{self.endpoint}/{self.name}/log",
+            namespace=self.namespace,
+            params=params,
+            stream=True,
+            timeout=timeout,
+        ) as resp:
+            lines = resp.aiter_lines()
+            while True:
+                # The cancel scope must not span the yield, because the sync
+                # wrapper runs each step of this generator in a new task.
+                with anyio.CancelScope(deadline=deadline) as scope:
+                    try:
+                        line = await lines.__anext__()
+                    except StopAsyncIteration:
+                        return
+                if scope.cancelled_caught:
+                    return
+                yield line
 
     def portforward(
         self,

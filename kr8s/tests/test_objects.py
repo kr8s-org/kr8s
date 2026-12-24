@@ -811,6 +811,60 @@ async def test_pod_logs(example_pod_spec):
     await pod.delete()
 
 
+async def test_pod_logs_follow_timeout_quiet(example_pod_spec):
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    try:
+        while not await pod.ready():
+            await anyio.sleep(0.1)
+        with anyio.fail_after(30):
+            lines = [line async for line in pod.logs(follow=True, timeout=2)]
+        assert lines == []
+    finally:
+        await pod.delete()
+
+
+@pytest.fixture
+async def chatty_pod(example_pod_spec):
+    example_pod_spec["spec"]["containers"][0]["name"] = "ubuntu"
+    example_pod_spec["spec"]["containers"][0]["image"] = "ubuntu:latest"
+    example_pod_spec["spec"]["containers"][0]["command"] = [
+        "sh",
+        "-c",
+        "while true; do date; sleep 0.2; done",
+    ]
+    pod = await Pod(example_pod_spec)
+    await pod.create()
+    while not await pod.ready():
+        await anyio.sleep(0.1)
+    yield pod
+    await pod.delete()
+
+
+async def test_pod_logs_follow_timeout_chatty(chatty_pod):
+    lines = []
+    start = time.monotonic()
+    with anyio.fail_after(30):
+        async for line in chatty_pod.logs(follow=True, timeout=2):
+            lines.append(line)
+    elapsed = time.monotonic() - start
+    assert lines
+    assert 2 <= elapsed < 10
+
+
+def test_pod_logs_follow_timeout_chatty_sync(chatty_pod):
+    pod = SyncPod.get(chatty_pod.name, namespace=chatty_pod.namespace)
+    lines = []
+    start = time.monotonic()
+    for line in pod.logs(follow=True, timeout=2):
+        lines.append(line)
+        if time.monotonic() - start > 30:
+            pytest.fail("logs(follow=True, timeout=2) did not stop")
+    elapsed = time.monotonic() - start
+    assert lines
+    assert 2 <= elapsed < 10
+
+
 async def test_pod_port_forward_context_manager(nginx_service):
     [nginx_pod, *_] = await nginx_service.ready_pods()
     async with nginx_pod.portforward(80, local_port=None) as port:
