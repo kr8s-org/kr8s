@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
@@ -398,6 +399,40 @@ async def test_api_timeout() -> None:
     api.timeout = 0.00001
     with pytest.raises(APITimeoutError):
         await api.version()
+
+
+async def test_forbidden_does_not_reauthenticate() -> None:
+    api = await kr8s.asyncio.api()
+    forbidden = httpx.Response(
+        403,
+        json={"message": "denied by webhook"},
+        request=httpx.Request("GET", "https://example.com"),
+    )
+    with patch.object(
+        api._session, "request", AsyncMock(return_value=forbidden)
+    ) as request:
+        with patch.object(api.auth, "reauthenticate", AsyncMock()) as reauthenticate:
+            with pytest.raises(kr8s.ServerError, match="denied by webhook"):
+                async with api.call_api("GET", version="v1", url="pods"):
+                    pass  # pragma: no cover
+    assert request.await_count == 1
+    reauthenticate.assert_not_awaited()
+
+
+async def test_unauthorized_in_caller_block_not_retried() -> None:
+    api = await kr8s.asyncio.api()
+    unauthorized = httpx.Response(
+        401, request=httpx.Request("GET", "https://example.com")
+    )
+    assert api._session
+    send = AsyncMock(wraps=api._session.request)
+    with patch.object(api._session, "request", send):
+        with patch.object(api.auth, "reauthenticate", AsyncMock()) as reauthenticate:
+            with pytest.raises(kr8s.ServerError):
+                async with api.call_api("GET", version="", base="/version"):
+                    unauthorized.raise_for_status()
+    assert send.await_count == 1
+    reauthenticate.assert_not_awaited()
 
 
 async def test_lookup_kind():
