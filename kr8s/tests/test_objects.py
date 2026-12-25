@@ -1154,13 +1154,22 @@ async def test_pod_exec_stdin(ubuntu_pod):
     assert b"foo" in ex.stdout
 
 
-async def test_exec_stdin_offers_v5_and_closes_stdin():
+@pytest.mark.parametrize(
+    "stdin,expected_stdout,expected_sent",
+    [
+        ("foo", b"foo", [b"\x00foo", b"\xff\x00"]),
+        ("", b"", [b"\x00", b"\xff\x00"]),
+    ],
+)
+async def test_exec_stdin_offers_v5_and_closes_stdin(
+    stdin, expected_stdout, expected_sent
+):
     ws = mock.Mock()
     ws.subprotocol = "v5.channel.k8s.io"
     ws.send_bytes = mock.AsyncMock()
     ws.receive_bytes = mock.AsyncMock(
         side_effect=[
-            b"\x01foo",
+            b"\x01" + stdin.encode(),
             b"\x03" + json.dumps({"status": "Success"}).encode(),
         ]
     )
@@ -1178,14 +1187,13 @@ async def test_exec_stdin_offers_v5_and_closes_stdin():
     resource.name = "mypod"
     resource.namespace = "default"
 
-    async with Exec(resource, ["cat"], container="nginx", stdin="foo").run() as ex:
-        assert ex.stdout == b"foo"
+    async with Exec(resource, ["cat"], container="nginx", stdin=stdin).run() as ex:
+        assert ex.stdout == expected_stdout
         assert ex.returncode == 0
 
     assert offered["subprotocols"] == ("v5.channel.k8s.io", "v4.channel.k8s.io")
     assert ws.send_bytes.await_args_list == [
-        mock.call(b"\x00foo"),
-        mock.call(b"\xff\x00"),
+        mock.call(frame) for frame in expected_sent
     ]
 
 
