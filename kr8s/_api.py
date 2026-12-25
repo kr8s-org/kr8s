@@ -124,8 +124,6 @@ class Api:
 
     async def _create_session(self) -> None:
         headers = {"User-Agent": self.__version__, "content-type": "application/json"}
-        if self.auth.token:
-            headers["Authorization"] = f"Bearer {self.auth.token}"
         if self._session:
             with contextlib.suppress(RuntimeError):
                 await self._session.aclose()
@@ -133,6 +131,7 @@ class Api:
         self._session = httpx.AsyncClient(
             base_url=self.auth.server,
             headers=headers,
+            auth=self.auth,
             verify=await self.auth.ssl_context(),
             timeout=self._timeout,
             follow_redirects=True,
