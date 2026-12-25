@@ -1358,7 +1358,7 @@ class Pod(APIObject):
                 The port on the Pod to forward to.
             local_port:
                 The local port to listen on. Defaults to ``"match"``, which will match the ``remote_port``.
-                Set to ``"auto"`` or ``None`` to find an available high port.
+                Set to ``"auto"`` or ``None`` to let the operating system pick a free port.
                 Set to an ``int`` to specify a specific port.
             address:
                 List of addresses or address to listen on. Defaults to ["127.0.0.1"], will listen only on 127.0.0.1.
@@ -1826,7 +1826,7 @@ class Service(APIObject):
                 The port on the Pod to forward to.
             local_port:
                 The local port to listen on. Defaults to ``"match"``, which will match the ``remote_port``.
-                Set to ``"auto"`` or ``None`` to find an available high port.
+                Set to ``"auto"`` or ``None`` to let the operating system pick a free port.
                 Set to an ``int`` to specify a specific port.
             address:
                 List of addresses or address to listen on. Defaults to ["127.0.0.1"], will listen only on 127.0.0.1.

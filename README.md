@@ -150,7 +150,7 @@ pod = Pod.get("my-pod")
 pf = pod.portforward(remote_port=1234, local_port=5678)
 
 # Starts the port forward in a background thread
-pf.start()
+port = pf.start()
 
 # Your other code goes here
 

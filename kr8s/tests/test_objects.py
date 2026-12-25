@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
+import asyncio
 import copy
 import datetime
+import errno
 import inspect
 import pathlib
 import platform
+import socket
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from unittest import mock
 
 import anyio
@@ -50,6 +53,7 @@ from kr8s.objects import (
     object_from_spec as sync_object_from_spec,
 )
 from kr8s.objects import objects_from_files as sync_objects_from_files
+from kr8s.portforward import PortForward as SyncPortForward
 
 DEFAULT_TIMEOUT = httpx.Timeout(30)
 CURRENT_DIR = pathlib.Path(__file__).parent
@@ -878,6 +882,50 @@ async def test_service_port_forward_context_manager(nginx_service):
             assert resp.status_code == 404
 
 
+async def test_service_port_forward_closes_open_connections(nginx_service):
+    client = None
+    try:
+        async with nginx_service.portforward(80, local_port=None) as port:
+            client = await anyio.connect_tcp("127.0.0.1", port)
+            await client.send(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            response = b""
+            while b"\r\n\r\n" not in response:
+                response += await client.receive()
+            assert response.startswith(b"HTTP/1.1 200")
+            # nginx keeps the connection alive, so the client stays connected on exit.
+            start = time.monotonic()
+        assert time.monotonic() - start < 5
+        with anyio.fail_after(5), pytest.raises(anyio.EndOfStream):
+            await client.receive()
+    finally:
+        if client is not None:
+            await client.aclose()
+
+
+def test_service_port_forward_closes_open_connections_sync(nginx_service):
+    nginx_service = SyncService.get(
+        nginx_service.name, namespace=nginx_service.namespace
+    )
+    client = None
+    try:
+        with nginx_service.portforward(80, local_port=None) as port:
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            client.sendall(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            response = b""
+            while b"\r\n\r\n" not in response:
+                chunk = client.recv(65536)
+                assert chunk
+                response += chunk
+            assert response.startswith(b"HTTP/1.1 200")
+            # nginx keeps the connection alive, so the client stays connected on exit.
+            start = time.monotonic()
+        assert time.monotonic() - start < 5
+        assert client.recv(65536) == b""
+    finally:
+        if client is not None:
+            client.close()
+
+
 async def test_service_port_forward_start_stop(nginx_service):
     pf = nginx_service.portforward(80, local_port=None)
     assert pf._bg_task is None
@@ -891,6 +939,24 @@ async def test_service_port_forward_start_stop(nginx_service):
         assert resp.status_code == 404
 
     await pf.stop()
+    assert pf._bg_task is None
+
+
+def test_service_port_forward_start_stop_sync(nginx_service):
+    nginx_service = SyncService.get(
+        nginx_service.name, namespace=nginx_service.namespace
+    )
+    pf = nginx_service.portforward(80, local_port=None)
+    port = pf.start()
+    try:
+        with httpx.Client(timeout=DEFAULT_TIMEOUT) as session:
+            resp = session.get(f"http://localhost:{port}/")
+            assert resp.status_code == 200
+    finally:
+        pf.stop()
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=5)
+    pf.stop()
     assert pf._bg_task is None
 
 
@@ -923,6 +989,280 @@ async def test_multiple_bind_addresses_port_forward(nginx_service):
 
     # Stop the port forwarding
     await pf.stop()
+
+
+@pytest.mark.skipif(
+    "macOS" in platform.platform(),
+    reason="Only 127.0.0.1 is bound by default on macOS, see https://github.com/kr8s-org/kr8s/issues/380",
+)
+async def test_port_forward_closes_every_bind_address():
+    def bound(port):
+        listening = []
+        for address in addresses:
+            with socket.socket() as probe:
+                probe.settimeout(5)
+                if probe.connect_ex((address, port)) == 0:
+                    listening.append(address)
+        return listening
+
+    addresses = ["127.0.0.1", "127.0.0.2"]
+    # _run only binds local listeners; it never contacts the Pod.
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto", address=addresses)
+
+    async with pf._run() as port:
+        assert bound(port) == addresses
+
+    assert bound(port) == []
+    assert pf.servers == []
+
+
+async def test_port_forward_aborts_client_that_stops_reading():
+    class FloodWebsocket:
+        async def send_bytes(self, data):
+            pass  # pragma: no cover
+
+        async def receive_bytes(self):
+            await anyio.sleep(0)
+            return b"\x00" + b"x" * 1024 * 1024
+
+    @asynccontextmanager
+    async def connect_websocket():
+        yield FloodWebsocket()
+
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto")
+    client = None
+    try:
+        with mock.patch.object(pf, "_connect_websocket", connect_websocket):
+            with anyio.fail_after(5):
+                async with pf as port:
+                    client = await anyio.connect_tcp("127.0.0.1", port)
+                    # The client never reads, so the forward cannot flush its buffer.
+                    while not any(
+                        w.transport.get_write_buffer_size() for w in pf._writers
+                    ):
+                        await anyio.sleep(0.01)
+    finally:
+        if client is not None:
+            await client.aclose()
+
+
+async def test_port_forward_start_raises_bind_error():
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+        pod = Pod({"metadata": {"name": "nonexistent"}})
+        pf = PortForward(pod, 80, local_port=port)
+        with anyio.fail_after(5), pytest.raises(OSError):
+            await pf.start()
+    assert pf._bg_task is None
+    assert pf.servers == []
+
+
+# 192.0.2.1 is in TEST-NET-1 (RFC 5737). No interface has it, so with the default
+# net.ipv4.ip_nonlocal_bind=0 a bind to it fails.
+UNBINDABLE = "192.0.2.1"
+
+
+def no_probe(*args):  # pragma: no cover
+    raise AssertionError("probing a port blocks the event loop")
+
+
+async def test_port_forward_start_closes_bound_addresses_on_error():
+    with socket.socket() as holder:
+        # Reserve the port without listening: the forward can still bind it
+        # (SO_REUSEADDR), but no other program can take it.
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", 0))
+        port = holder.getsockname()[1]
+        pod = Pod({"metadata": {"name": "nonexistent"}})
+        pf = PortForward(pod, 80, local_port=port, address=["127.0.0.1", UNBINDABLE])
+        with anyio.fail_after(5), pytest.raises(OSError):
+            await pf.start()
+        with pytest.raises(OSError):
+            await anyio.connect_tcp("127.0.0.1", port)
+        assert pf.servers == []
+
+
+@pytest.mark.parametrize("address", [["localhost"], [""]], ids=["localhost", "any"])
+async def test_port_forward_auto_port_binds_one_port_without_probing(address):
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto", address=address)
+    with mock.patch.object(socket.socket, "connect_ex", no_probe), anyio.fail_after(5):
+        port = await pf.start()
+        # A host name can resolve to an IPv4 and an IPv6 address, both use one port.
+        ports = {s.getsockname()[1] for srv in pf.servers for s in srv.sockets}
+        await pf.stop()
+    assert ports == {port}
+
+
+@pytest.mark.parametrize(
+    "address", [["127.0.0.1", UNBINDABLE], [UNBINDABLE]], ids=["second", "first"]
+)
+async def test_port_forward_auto_port_raises_bind_error_without_probing(address):
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto", address=address)
+    with mock.patch.object(socket.socket, "connect_ex", no_probe), anyio.fail_after(5):
+        with pytest.raises(OSError):
+            await pf.start()
+    assert pf.servers == []
+
+
+@pytest.mark.parametrize(
+    "order", [1, -1], ids=["unavailable-first", "unavailable-last"]
+)
+@pytest.mark.parametrize("failure", ["native", "eaddrnotavail", "no-sockets"])
+async def test_port_forward_auto_port_skips_unavailable_address(order, failure):
+    async def getaddrinfo(host, port, **kwargs):
+        assert host == "kr8s-test-host"
+        # Like localhost on a host with IPv6 off: ::1 resolves but cannot be bound.
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0))
+            for address in (UNBINDABLE, "127.0.0.1")[::order]
+        ]
+
+    real_start_server = asyncio.start_server
+
+    async def start_server(*args, host, **kwargs):
+        # How Python 3.9 and 3.10 fail on an unavailable address family.
+        if host == UNBINDABLE and failure == "eaddrnotavail":
+            raise OSError(errno.EADDRNOTAVAIL, "cannot assign requested address")
+        if host == UNBINDABLE and failure == "no-sockets":
+            return mock.Mock(sockets=())
+        return await real_start_server(*args, host=host, **kwargs)
+
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto", address="kr8s-test-host")
+    with mock.patch("anyio.getaddrinfo", getaddrinfo):
+        with mock.patch("asyncio.start_server", start_server), anyio.fail_after(5):
+            port = await pf.start()
+        sockets = [
+            (srv.is_serving(), s.getsockname())
+            for srv in pf.servers
+            for s in srv.sockets
+        ]
+        await pf.stop()
+    assert sockets == [(True, ("127.0.0.1", port))]
+
+
+@pytest.mark.skipif(
+    "macOS" in platform.platform(),
+    reason="Only 127.0.0.1 is bound by default on macOS, see https://github.com/kr8s-org/kr8s/issues/380",
+)
+async def test_port_forward_auto_port_skips_busy_address():
+    async def getaddrinfo(host, port, **kwargs):
+        assert host == "kr8s-test-host"
+        # Like localhost, where another program holds the port on ::1.
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0))
+            for address in ("127.0.0.1", "127.0.0.2")
+        ]
+
+    holders = []
+    real_start_server = asyncio.start_server
+
+    async def start_server(*args, host, port, **kwargs):
+        if host == "127.0.0.2":
+            holder = socket.socket()
+            holders.append(holder)
+            holder.bind((host, port))
+            holder.listen()
+        return await real_start_server(*args, host=host, port=port, **kwargs)
+
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto", address="kr8s-test-host")
+    try:
+        with mock.patch("anyio.getaddrinfo", getaddrinfo):
+            with mock.patch("asyncio.start_server", start_server), anyio.fail_after(5):
+                port = await pf.start()
+            sockets = [s.getsockname() for srv in pf.servers for s in srv.sockets]
+            await pf.stop()
+    finally:
+        for holder in holders:
+            holder.close()
+    assert len(holders) == 1
+    assert sockets == [("127.0.0.1", port)]
+
+
+async def test_port_forward_stop_closes_listeners_and_is_idempotent():
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto")
+    with anyio.fail_after(5):
+        port = await pf.start()
+        await pf.stop()
+        # A blocking connect, so the loop cannot close the listener in the meantime.
+        with pytest.raises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        await pf.stop()
+    assert pf._bg_task is None
+
+
+async def test_port_forward_auto_port_host_without_address():
+    async def getaddrinfo(host, port, **kwargs):
+        return []
+
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto", address="kr8s-test-host")
+    with mock.patch("anyio.getaddrinfo", getaddrinfo), anyio.fail_after(5):
+        with pytest.raises(OSError, match="resolved to no address"):
+            await pf.start()
+    assert pf._bg_task is None
+
+
+async def test_port_forward_concurrent_start_returns_bound_port():
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto")
+    ports = []
+
+    async def start():
+        ports.append(await pf.start())
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(start)
+            tg.start_soon(start)
+        await pf.stop()
+    assert ports[0] == ports[1] != 0
+
+
+async def test_port_forward_cancelled_start_stops_background_task():
+    resolving = anyio.Event()
+    tasks = []
+
+    async def getaddrinfo(*args, **kwargs):
+        tasks.append(asyncio.current_task())
+        resolving.set()
+        await anyio.sleep_forever()
+
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    pf = PortForward(pod, 80, local_port="auto")
+    with mock.patch("anyio.getaddrinfo", getaddrinfo), anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(pf.start)
+            await resolving.wait()
+            tg.cancel_scope.cancel()
+        await asyncio.wait(tasks)
+    assert tasks[0].cancelled()
+    assert pf._bg_task is None
+
+
+def test_port_forward_sync_start_raises_bind_error():
+    pod = SyncPod({"metadata": {"name": "nonexistent"}})
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        pf = SyncPortForward(pod, 80, local_port=holder.getsockname()[1])
+        with pytest.raises(OSError):
+            pf.start()
+    assert pf._bg_task is None
+
+
+async def test_port_forward_requires_an_address():
+    pod = Pod({"metadata": {"name": "nonexistent"}})
+    with pytest.raises(ValueError):
+        PortForward(pod, 80, address=[])
 
 
 async def test_scalable_dot_notation():
