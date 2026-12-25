@@ -3,11 +3,12 @@
 import copy
 import datetime
 import inspect
+import json
 import pathlib
 import platform
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from unittest import mock
 
 import anyio
@@ -19,7 +20,7 @@ import kr8s
 from kr8s._api import Api
 from kr8s._async_utils import anext
 from kr8s._exceptions import NotFoundError
-from kr8s._exec import CompletedExec, ExecError
+from kr8s._exec import CompletedExec, Exec, ExecError
 from kr8s.asyncio.objects import (
     APIObject,
     ConfigMap,
@@ -1148,10 +1149,79 @@ async def test_pod_exec_to_file(ubuntu_pod):
         assert b"invalid date" in tmp.read()
 
 
-@pytest.mark.xfail(reason="Exec protocol v5.channel.k8s.io not available")
 async def test_pod_exec_stdin(ubuntu_pod):
     ex = await ubuntu_pod.exec(["cat"], stdin="foo")
     assert b"foo" in ex.stdout
+
+
+@pytest.mark.parametrize(
+    "stdin,expected_stdout,expected_sent",
+    [
+        ("foo", b"foo", [b"\x00foo", b"\xff\x00"]),
+        ("", b"", [b"\x00", b"\xff\x00"]),
+    ],
+)
+async def test_exec_stdin_offers_v5_and_closes_stdin(
+    stdin, expected_stdout, expected_sent
+):
+    ws = mock.Mock()
+    ws.subprotocol = "v5.channel.k8s.io"
+    ws.send_bytes = mock.AsyncMock()
+    ws.receive_bytes = mock.AsyncMock(
+        side_effect=[
+            b"\x01" + stdin.encode(),
+            b"\x03" + json.dumps({"status": "Success"}).encode(),
+        ]
+    )
+    offered = {}
+
+    @asynccontextmanager
+    async def open_websocket(**kwargs):
+        offered.update(kwargs)
+        yield ws
+
+    resource = mock.Mock()
+    resource.api.open_websocket = open_websocket
+    resource.version = "v1"
+    resource.endpoint = "pods"
+    resource.name = "mypod"
+    resource.namespace = "default"
+
+    async with Exec(resource, ["cat"], container="nginx", stdin=stdin).run() as ex:
+        assert ex.stdout == expected_stdout
+        assert ex.returncode == 0
+
+    assert offered["subprotocols"] == ("v5.channel.k8s.io", "v4.channel.k8s.io")
+    assert ws.send_bytes.await_args_list == [
+        mock.call(frame) for frame in expected_sent
+    ]
+
+
+async def test_exec_stdin_raises_when_server_negotiates_v4():
+    ws = mock.Mock()
+    ws.subprotocol = "v4.channel.k8s.io"
+    ws.send_bytes = mock.AsyncMock()
+    ws.receive_bytes = mock.AsyncMock()
+    offered = {}
+
+    @asynccontextmanager
+    async def open_websocket(**kwargs):
+        offered.update(kwargs)
+        yield ws
+
+    resource = mock.Mock()
+    resource.api.open_websocket = open_websocket
+    resource.version = "v1"
+    resource.endpoint = "pods"
+    resource.name = "mypod"
+    resource.namespace = "default"
+
+    with pytest.raises(ExecError, match="Stdin is not supported with protocol v4"):
+        async with Exec(resource, ["cat"], container="nginx", stdin="foo").run():
+            pass
+
+    assert offered["subprotocols"] == ("v5.channel.k8s.io", "v4.channel.k8s.io")
+    ws.send_bytes.assert_not_awaited()
 
 
 async def test_pod_exec_not_ready(ns):

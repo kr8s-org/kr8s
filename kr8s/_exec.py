@@ -19,7 +19,7 @@ STDERR_CHANNEL: int = 2
 ERROR_CHANNEL: int = 3
 RESIZE_CHANNEL: int = 4
 CLOSE_CHANNEL: int = 255
-EXEC_PROTOCOL: str = "v4.channel.k8s.io"
+EXEC_PROTOCOLS: tuple[str, ...] = ("v5.channel.k8s.io", "v4.channel.k8s.io")
 
 
 class Exec:
@@ -60,7 +60,7 @@ class Exec:
         async with self._resource.api.open_websocket(
             version=self._resource.version,
             url=f"{self._resource.endpoint}/{self._resource.name}/exec",
-            subprotocols=(EXEC_PROTOCOL,),
+            subprotocols=EXEC_PROTOCOLS,
             namespace=self._resource.namespace,
             params={
                 "command": self.args,
@@ -70,17 +70,17 @@ class Exec:
                 "stdin": "true" if self._stdin is not None else "false",
             },
         ) as ws:
-            if self._stdin:
+            if self._stdin is not None:
                 if ws.subprotocol != "v5.channel.k8s.io":
                     raise ExecError(
                         "Stdin is not supported with protocol "
                         f"{ws.subprotocol}, only with v5.channel.k8s.io"
                     )
                 if isinstance(self._stdin, str):
-                    await ws.send_bytes(STDIN_CHANNEL.to_bytes() + self._stdin.encode())  # type: ignore
+                    await ws.send_bytes(bytes([STDIN_CHANNEL]) + self._stdin.encode())
                 else:
-                    await ws.send_bytes(STDIN_CHANNEL.to_bytes() + self._stdin.read())  # type: ignore
-                await ws.send_bytes(CLOSE_CHANNEL.to_bytes() + STDIN_CHANNEL.to_bytes())  # type: ignore
+                    await ws.send_bytes(bytes([STDIN_CHANNEL]) + self._stdin.read())
+                await ws.send_bytes(bytes([CLOSE_CHANNEL, STDIN_CHANNEL]))
             while True:
                 message = await ws.receive_bytes(timeout=self._timeout)
                 channel, message = int(message[0]), message[1:]
