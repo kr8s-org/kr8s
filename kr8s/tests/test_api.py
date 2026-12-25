@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
 import queue
+import ssl
 import sys
 import threading
 import warnings
@@ -9,6 +10,8 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
+import httpx_ws
 import pytest
 from packaging.version import parse as parse_version
 
@@ -398,6 +401,214 @@ async def test_api_timeout() -> None:
     api.timeout = 0.00001
     with pytest.raises(APITimeoutError):
         await api.version()
+
+
+async def test_forbidden_does_not_reauthenticate() -> None:
+    api = await kr8s.asyncio.api()
+    forbidden = httpx.Response(
+        403,
+        json={"message": "denied by webhook"},
+        request=httpx.Request("GET", "https://example.com"),
+    )
+    with patch.object(
+        api._session, "request", AsyncMock(return_value=forbidden)
+    ) as request:
+        with patch.object(api.auth, "reauthenticate", AsyncMock()) as reauthenticate:
+            with pytest.raises(kr8s.ServerError, match="denied by webhook"):
+                async with api.call_api("GET", version="v1", url="pods"):
+                    pass  # pragma: no cover
+    assert request.await_count == 1
+    reauthenticate.assert_not_awaited()
+
+
+async def test_unauthorized_in_caller_block_not_retried() -> None:
+    api = await kr8s.asyncio.api()
+    unauthorized = httpx.Response(
+        401, request=httpx.Request("GET", "https://example.com")
+    )
+    assert api._session
+    send = AsyncMock(wraps=api._session.request)
+    with patch.object(api._session, "request", send):
+        with patch.object(api.auth, "reauthenticate", AsyncMock()) as reauthenticate:
+            with pytest.raises(kr8s.ServerError):
+                async with api.call_api("GET", version="", base="/version"):
+                    unauthorized.raise_for_status()
+    assert send.await_count == 1
+    reauthenticate.assert_not_awaited()
+
+
+def _unauthorized(**kwargs) -> httpx.Response:
+    return httpx.Response(401, request=httpx.Request("GET", "https://example.com"))
+
+
+async def test_reauthenticate_keeps_requests_in_flight() -> None:
+    api = await kr8s.asyncio.api()
+    held = api._session
+    assert held is not None
+    send = held.request
+    arrived, release = anyio.Event(), anyio.Event()
+
+    async def request(**kwargs) -> httpx.Response:
+        if arrived.is_set():
+            return _unauthorized()
+        arrived.set()
+        await release.wait()
+        return await send(**kwargs)
+
+    with patch.object(held, "request", request):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(api.version)
+            await arrived.wait()
+            await api.version()
+            assert api._session is not held
+            assert not held.is_closed
+            release.set()
+    assert held.is_closed
+
+
+async def test_concurrent_401s_reauthenticate_once() -> None:
+    api = await kr8s.asyncio.api()
+    arrived = 0
+    all_arrived = anyio.Event()
+
+    async def unauthorized(**kwargs) -> httpx.Response:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 4:
+            all_arrived.set()
+        await all_arrived.wait()
+        return _unauthorized()
+
+    with patch.object(api._session, "request", unauthorized):
+        with patch.object(api.auth, "reauthenticate", AsyncMock()) as reauthenticate:
+            async with anyio.create_task_group() as tg:
+                for _ in range(4):
+                    tg.start_soon(api.version)
+    assert reauthenticate.await_count == 1
+
+
+async def test_ssl_verification_error_renews_session() -> None:
+    api = await kr8s.asyncio.api()
+    held = api._session
+    assert held is not None
+    failing = AsyncMock(side_effect=ssl.SSLCertVerificationError())
+    with patch.object(held, "request", failing):
+        assert await api.version()
+    assert failing.await_count == 1
+    assert api._session is not held
+    assert held.is_closed
+
+
+async def test_stream_error_raises_server_error() -> None:
+    api = await kr8s.asyncio.api()
+    with pytest.raises(kr8s.ServerError, match="not found") as e:
+        async with api.call_api(
+            "GET",
+            version="v1",
+            namespace="default",
+            url="pods/kr8s-absent/log",
+            stream=True,
+        ):
+            pass  # pragma: no cover
+    assert e.value.response.status_code == 404
+
+
+def _fake_aconnect_ws(statuses, seen_tokens):
+    @asynccontextmanager
+    async def aconnect_ws(client, url, **kwargs):
+        # The headers the upgrade request is sent with, auth flow included.
+        request = client.build_request("GET", url)
+        if client.auth is not None:
+            request = await anext(client.auth.async_auth_flow(request))
+        seen_tokens.append(request.headers.get("Authorization"))
+        status = statuses.pop(0)
+        if status != 101:
+            raise httpx_ws.WebSocketUpgradeError(
+                httpx.Response(status, request=httpx.Request("GET", url))
+            )
+        yield "websocket"
+
+    return aconnect_ws
+
+
+async def test_open_websocket_reauthenticates_on_upgrade_401() -> None:
+    api = await kr8s.asyncio.api()
+
+    async def reauthenticate():
+        api.auth.token = "renewed"
+
+    seen_tokens: list = []
+    try:
+        with (
+            patch.object(api.auth, "token", "expired"),
+            patch.object(
+                api.auth, "reauthenticate", AsyncMock(side_effect=reauthenticate)
+            ) as reauth,
+            patch.object(
+                httpx_ws, "aconnect_ws", _fake_aconnect_ws([401, 101], seen_tokens)
+            ),
+        ):
+            await api._create_session()
+            async with api.open_websocket(version="v1", url="pods") as ws:
+                assert ws == "websocket"
+    finally:
+        await api._create_session()
+    reauth.assert_awaited_once()
+    assert seen_tokens == ["Bearer expired", "Bearer renewed"]
+
+
+@pytest.mark.parametrize(
+    "statuses, reauths",
+    [([400], 0), ([403], 0), ([500], 0), ([401] * 4, 3)],
+)
+async def test_open_websocket_upgrade_error_raises(statuses, reauths) -> None:
+    api = await kr8s.asyncio.api()
+    attempts = len(statuses)
+    seen_tokens: list = []
+    with (
+        patch.object(api.auth, "reauthenticate", AsyncMock()) as reauth,
+        patch.object(api, "_create_session", AsyncMock()),
+        patch.object(httpx_ws, "aconnect_ws", _fake_aconnect_ws(statuses, seen_tokens)),
+    ):
+        with pytest.raises(httpx_ws.WebSocketUpgradeError):
+            async with api.open_websocket(version="v1", url="pods"):
+                pass  # pragma: no cover
+    assert reauth.await_count == reauths
+    assert len(seen_tokens) == attempts
+
+
+async def test_open_websocket_does_not_retry_after_connecting() -> None:
+    api = await kr8s.asyncio.api()
+    seen_tokens: list = []
+    with (
+        patch.object(api.auth, "reauthenticate", AsyncMock()) as reauth,
+        patch.object(httpx_ws, "aconnect_ws", _fake_aconnect_ws([101], seen_tokens)),
+    ):
+        with pytest.raises(httpx_ws.WebSocketUpgradeError):
+            async with api.open_websocket(version="v1", url="pods"):
+                raise httpx_ws.WebSocketUpgradeError(
+                    httpx.Response(401, request=httpx.Request("GET", "pods"))
+                )
+    reauth.assert_not_awaited()
+    assert len(seen_tokens) == 1
+
+
+async def test_open_websocket_disconnect_error_raises() -> None:
+    api = await kr8s.asyncio.api()
+
+    @asynccontextmanager
+    async def aconnect_ws(client, url, **kwargs):
+        raise httpx_ws.WebSocketDisconnect(code=1011)
+        yield  # pragma: no cover
+
+    with (
+        patch.object(api.auth, "reauthenticate", AsyncMock()) as reauth,
+        patch.object(httpx_ws, "aconnect_ws", aconnect_ws),
+    ):
+        with pytest.raises(httpx_ws.WebSocketDisconnect):
+            async with api.open_websocket(version="v1", url="pods"):
+                pass  # pragma: no cover
+    reauth.assert_not_awaited()
 
 
 async def test_lookup_kind():

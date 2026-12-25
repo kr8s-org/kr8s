@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import copy
 import json
@@ -85,6 +86,11 @@ class Api:
         self._kubeconfig = kwargs.get("kubeconfig")
         self._serviceaccount = kwargs.get("serviceaccount")
         self._session: httpx.AsyncClient | None = None
+        # A replaced session stays open until its last request ends.
+        self._session_users: collections.Counter[httpx.AsyncClient] = (
+            collections.Counter()
+        )
+        self._renew_lock = anyio.Lock()
         self._timeout = None
         self.auth = KubeAuth(
             url=self._url,
@@ -126,11 +132,7 @@ class Api:
         headers = {"User-Agent": self.__version__, "content-type": "application/json"}
         if self.auth.token:
             headers["Authorization"] = f"Bearer {self.auth.token}"
-        if self._session:
-            with contextlib.suppress(RuntimeError):
-                await self._session.aclose()
-            self._session = None
-        self._session = httpx.AsyncClient(
+        session = httpx.AsyncClient(
             base_url=self.auth.server,
             headers=headers,
             verify=await self.auth.ssl_context(),
@@ -138,6 +140,39 @@ class Api:
             follow_redirects=True,
             proxy=self.auth.proxy,
         )
+        old, self._session = self._session, session
+        if old is not None and not self._session_users[old]:
+            await self._close_session(old)
+
+    @staticmethod
+    async def _close_session(session: httpx.AsyncClient) -> None:
+        with anyio.CancelScope(shield=True), contextlib.suppress(RuntimeError):
+            await session.aclose()
+
+    @contextlib.asynccontextmanager
+    async def _using_session(self) -> AsyncGenerator[httpx.AsyncClient]:
+        """The current session, counted as in use until the block ends."""
+        if not self._session or self._session.is_closed:
+            await self._create_session()
+        session = self._session
+        assert session
+        self._session_users[session] += 1
+        try:
+            yield session
+        finally:
+            self._session_users[session] -= 1
+            if not self._session_users[session]:
+                del self._session_users[session]
+                if session is not self._session:
+                    await self._close_session(session)
+
+    async def _renew_session(self, stale: httpx.AsyncClient) -> None:
+        """Reauthenticate and replace *stale*, unless another task already did."""
+        async with self._renew_lock:
+            if self._session is not stale:
+                return
+            await self.auth.reauthenticate()
+            await self._create_session()
 
     def _construct_url(
         self,
@@ -174,41 +209,47 @@ class Api:
         **kwargs,
     ) -> AsyncGenerator[httpx.Response]:
         """Make a Kubernetes API request."""
-        if not self._session or self._session.is_closed:
-            await self._create_session()
         url = self._construct_url(version, base, namespace, url)
         kwargs.update(url=url, method=method)
         if self.auth.tls_server_name:
             kwargs["extensions"] = {"sni_hostname": self.auth.tls_server_name}
         auth_attempts = 0
         ssl_attempts = 0
+        session: httpx.AsyncClient | None = None
         while True:
+            yielded = False
             try:
-                if stream:
-                    assert self._session
-                    async with self._session.stream(**kwargs) as response:
-                        if response.is_error and raise_for_status:
-                            # NOTE: Avoid `httpx.ResponseNotRead` w/ streaming requests
-                            # https://github.com/encode/httpx/discussions/1856#discussioncomment-1316674
-                            await response.aread()
+                async with self._using_session() as session:
+                    if stream:
+                        async with session.stream(**kwargs) as response:
+                            if response.is_error and raise_for_status:
+                                # NOTE: Avoid `httpx.ResponseNotRead` w/ streaming requests
+                                # https://github.com/encode/httpx/discussions/1856#discussioncomment-1316674
+                                await response.aread()
+                                response.raise_for_status()
+                            yielded = True
+                            yield response
+                    else:
+                        response = await session.request(**kwargs)
+                        if raise_for_status:
                             response.raise_for_status()
+                        yielded = True
                         yield response
-                else:
-                    assert self._session
-                    response = await self._session.request(**kwargs)
-                    if raise_for_status:
-                        response.raise_for_status()
-                    yield response
             except httpx.HTTPStatusError as e:
-                # If we get a 401 or 403 our credentials may have expired so we
-                # reauthenticate and try again a few times before giving up.
-                if e.response.status_code in (401, 403) and auth_attempts < 3:
+                # A 401 may mean expired credentials: reauthenticate and retry.
+                # A 403 is a denial (RBAC, an admission webhook): raise it.
+                # Never retry after yielding: a second yield breaks the context manager.
+                if (
+                    e.response.status_code == 401
+                    and auth_attempts < 3
+                    and not yielded
+                    and session
+                ):
                     logger.debug(
                         f"Unauthorized {e.response.status_code} error, reauthenticating attempt {auth_attempts}"
                     )
                     auth_attempts += 1
-                    await self.auth.reauthenticate()
-                    await self._create_session()
+                    await self._renew_session(session)
                     continue
                 else:
                     if e.response.status_code >= 400 and e.response.status_code < 500:
@@ -231,10 +272,9 @@ class Api:
             except ssl.SSLCertVerificationError:
                 # In some rare edge cases the SSL verification fails, so we try again
                 # a few times before giving up.
-                if ssl_attempts < 3:
+                if ssl_attempts < 3 and session:
                     ssl_attempts += 1
-                    await self.auth.reauthenticate()
-                    await self._create_session()
+                    await self._renew_session(session)
                     continue
                 else:
                     raise
@@ -254,28 +294,42 @@ class Api:
         **kwargs,
     ) -> AsyncGenerator[httpx_ws.AsyncWebSocketSession]:
         """Open a websocket connection to a Kubernetes API endpoint."""
-        if not self._session or self._session.is_closed:
-            await self._create_session()
         url = self._construct_url(version, base, namespace, url)
         kwargs.update(url=url)
         if self.auth.tls_server_name:
             kwargs["extensions"] = {"sni_hostname": self.auth.tls_server_name}
         auth_attempts = 0
+        session: httpx.AsyncClient | None = None
+        connected = False
         while True:
             try:
                 with _httpx_ws_exception_fixer():
-                    async with httpx_ws.aconnect_ws(
-                        client=self._session, **kwargs
-                    ) as response:
-                        yield response
+                    async with self._using_session() as session:
+                        async with httpx_ws.aconnect_ws(
+                            client=session, **kwargs
+                        ) as response:
+                            connected = True
+                            yield response
+            except httpx_ws.WebSocketUpgradeError as e:
+                # A 401 may mean expired credentials: reauthenticate and retry.
+                # A 403 is a denial (RBAC, an admission webhook): raise it.
+                # Never retry once connected: the error came from the caller.
+                if (
+                    e.response.status_code == 401
+                    and auth_attempts < 3
+                    and session
+                    and not connected
+                ):
+                    logger.debug(
+                        f"Unauthorized {e.response.status_code} error, reauthenticating attempt {auth_attempts}"
+                    )
+                    auth_attempts += 1
+                    await self._renew_session(session)
+                    continue
+                raise
             except httpx_ws.WebSocketDisconnect as e:
                 if e.code and e.code != 1000:
-                    if e.code in (401, 403) and auth_attempts < 3:
-                        auth_attempts += 1
-                        await self.auth.reauthenticate()
-                        continue
-                    else:
-                        raise
+                    raise
             break
 
     async def version(self) -> dict:
