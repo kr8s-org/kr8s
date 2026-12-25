@@ -230,3 +230,4 @@ def serviceaccount(k8s_cluster, k8s_token, ns):
 def ensure_new_api_between_tests():
     yield
     Api._instances.clear()
+    Api._api_resources_cache.clear()

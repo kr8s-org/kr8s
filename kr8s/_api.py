@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import itertools
 import json
 import logging
 import ssl
@@ -34,7 +35,6 @@ from ._constants import (
 )
 from ._data_utils import dict_to_selector, sort_versions
 from ._exceptions import APITimeoutError, ServerError
-from ._vendored.asyncache import cached  # type: ignore
 from ._version import __version__
 
 if TYPE_CHECKING:
@@ -46,6 +46,64 @@ if sys.version_info < (3, 11):
 ALL = "all"
 logger = logging.getLogger(__name__)
 _HTTPX_WS_VERSION = parse_version(metadata_version("httpx-ws"))
+# Ask for aggregated discovery first and the per group version format second, as client-go does
+# https://github.com/kubernetes/client-go/blob/v0.37.3/discovery/discovery_client.go#L61-L68
+DISCOVERY_ACCEPT_HEADERS = {
+    "Accept": "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json"
+}
+
+
+def _is_aggregated_discovery(response: httpx.Response) -> bool:
+    """Check whether a discovery response is an aggregated discovery document."""
+    media_type, *params = response.headers.get("content-type", "").split(";")
+    parameters = dict(p.strip().split("=", 1) for p in params if "=" in p)
+    return (
+        media_type.strip() == "application/json"
+        and parameters.get("g") == "apidiscovery.k8s.io"
+        and parameters.get("v") == "v2"
+        and parameters.get("as") == "APIGroupDiscoveryList"
+    )
+
+
+def _aggregated_discovery_resources(groups: list[dict]) -> list[dict]:
+    """Convert aggregated discovery groups into the per group version resource format.
+
+    The groups and versions are sorted in the same order as the per group version
+    requests. Stale group versions and resources without a kind are skipped, as
+    client-go does.
+    """
+    resources = []
+
+    def group_name(group: dict) -> str:
+        return (group.get("metadata") or {}).get("name", "")
+
+    for group in sorted(groups or [], key=group_name):
+        name = group_name(group)
+        group_versions = {}
+        for v in group.get("versions") or []:
+            gv = f"{name}/{v['version']}" if name else v["version"]
+            if v.get("freshness") == "Stale":
+                logger.debug(f"Skipping stale API group version {gv}")
+                continue
+            group_versions[gv] = v
+        for group_version in sort_versions(list(group_versions)):
+            for r in group_versions[group_version].get("resources") or []:
+                kind = (r.get("responseKind") or {}).get("kind")
+                if not kind:
+                    continue
+                resource = {
+                    "version": group_version,
+                    "name": r["resource"],
+                    "singularName": r.get("singularResource", ""),
+                    "namespaced": r.get("scope") == "Namespaced",
+                    "kind": kind,
+                    "verbs": r.get("verbs") or [],
+                }
+                for key in ("shortNames", "categories"):
+                    if key in r:
+                        resource[key] = r[key]
+                resources.append(resource)
+    return resources
 
 
 @contextmanager
@@ -73,6 +131,11 @@ class Api:
 
     _asyncio = True
     _instances: dict[str, weakref.WeakValueDictionary] = {}
+    # API resources per API server, cached for 6 hours because kubectl does
+    # https://github.com/kubernetes/cli-runtime/blob/v0.37.3/pkg/genericclioptions/config_flags.go#L318-L320
+    _api_resources_cache: TTLCache = TTLCache(16, 60 * 60 * 6)
+    _api_resources_cache_lock = threading.Lock()
+    _api_resources_generation = itertools.count()
 
     def __init__(self, **kwargs) -> None:
         if not kwargs.pop("bypass_factory", False):
@@ -86,6 +149,7 @@ class Api:
         self._serviceaccount = kwargs.get("serviceaccount")
         self._session: httpx.AsyncClient | None = None
         self._timeout = None
+        self._api_resources_lock = anyio.Lock()
         self.auth = KubeAuth(
             url=self._url,
             kubeconfig=self._kubeconfig,
@@ -158,7 +222,8 @@ class Api:
             parts.append(version)
         if namespace:
             parts.extend(["namespaces", namespace])
-        parts.append(url)
+        if url:
+            parts.append(url)
         return "/".join(parts)
 
     @contextlib.asynccontextmanager
@@ -383,10 +448,17 @@ class Api:
         self, kind, skip_cache: bool = False
     ) -> tuple[str, str, bool]:
         """Lookup a Kubernetes resource kind."""
+        return await self._async_lookup_kind(
+            kind, skip_cache, self._next_api_resources_generation()
+        )
+
+    async def _async_lookup_kind(
+        self, kind, skip_cache: bool, generation: int
+    ) -> tuple[str, str, bool]:
         from ._objects import parse_kind
 
         if skip_cache:
-            resources = await self.async_api_resources_uncached()
+            _, resources = await self._async_api_resources_since(generation)
         else:
             resources = await self.async_api_resources()
         kind, group, version = parse_kind(kind)
@@ -411,8 +483,11 @@ class Api:
                     resource["namespaced"],
                 )
 
+        # Retry once; it fetches only if no fetch started after this lookup began,
+        # like client-go's Fresh() check
+        # https://github.com/kubernetes/client-go/blob/v0.37.3/restmapper/discovery.go#L300-L311
         if not skip_cache:
-            return await self.async_lookup_kind(kind, skip_cache=True)
+            return await self._async_lookup_kind(kind, True, generation)
 
         raise ValueError(f"Kind {kind} not found.")
 
@@ -690,32 +765,68 @@ class Api:
         """Get the Kubernetes API resources."""
         return await self.async_api_resources()
 
-    # Cache for 6 hours because kubectl does
-    # https://github.com/kubernetes/cli-runtime/blob/980bedf450ab21617b33d68331786942227fe93a/pkg/genericclioptions/config_flags.go#L297
-    @cached(TTLCache(1, 60 * 60 * 6))
     async def async_api_resources(self) -> list[dict]:
-        return await self.async_api_resources_uncached()
+        return (await self._async_api_resources_since(None))[1]
+
+    def _next_api_resources_generation(self) -> int:
+        with self._api_resources_cache_lock:
+            return next(self._api_resources_generation)
+
+    async def _async_api_resources_since(
+        self, generation: int | None
+    ) -> tuple[int, list[dict]]:
+        """Get the API resources and the generation of their fetch.
+
+        Fetch them again unless a fetch started after ``generation``.
+        """
+        # One lock per instance, so concurrent callers share one discovery, as client-go does
+        # https://github.com/kubernetes/client-go/blob/v0.37.3/discovery/cached/memory/memcache.go#L112-L122
+        # Not one per server: an anyio lock cannot be shared across event loops, so two
+        # cold Api objects on one server, such as a sync and an async one, can both fetch.
+        # Read the server once: reauthenticate() empties it while it runs.
+        server = self.auth.server
+        async with self._api_resources_lock:
+            with self._api_resources_cache_lock:
+                cached = self._api_resources_cache.get(server) if server else None
+            if cached is None or (generation is not None and cached[0] <= generation):
+                fetched = self._next_api_resources_generation()
+                cached = (fetched, await self.async_api_resources_uncached())
+                if server:
+                    with self._api_resources_cache_lock:
+                        current = self._api_resources_cache.get(server)
+                        if current is None or current[0] < fetched:
+                            self._api_resources_cache[server] = cached
+            return cached
 
     async def async_api_resources_uncached(self) -> list[dict]:
         """Get the Kubernetes API resources."""
         resources = []
-        async with self.call_api(method="GET", version="", base="/api") as response:
+        async with self.call_api(
+            method="GET", version="", base="/api", headers=DISCOVERY_ACCEPT_HEADERS
+        ) as response:
             core_api_list = response.json()
-
-        for version in core_api_list["versions"]:
-            async with self.call_api(
-                method="GET", version="", base="/api", url=version
-            ) as response:
-                resource = response.json()
-            resources.extend(
-                [
-                    {"version": version, **r}
-                    for r in resource["resources"]
-                    if "/" not in r["name"]
-                ]
-            )
-        async with self.call_api(method="GET", version="", base="/apis") as response:
+        if _is_aggregated_discovery(response):
+            resources.extend(_aggregated_discovery_resources(core_api_list["items"]))
+        else:
+            for version in core_api_list["versions"]:
+                async with self.call_api(
+                    method="GET", version="", base="/api", url=version
+                ) as response:
+                    resource = response.json()
+                resources.extend(
+                    [
+                        {"version": version, **r}
+                        for r in resource["resources"]
+                        if "/" not in r["name"]
+                    ]
+                )
+        async with self.call_api(
+            method="GET", version="", base="/apis", headers=DISCOVERY_ACCEPT_HEADERS
+        ) as response:
             api_list = response.json()
+        if _is_aggregated_discovery(response):
+            resources.extend(_aggregated_discovery_resources(api_list["items"]))
+            return resources
         for api in sorted(api_list["groups"], key=lambda d: d["name"]):
             for api_version in sort_versions(
                 api["versions"], key=lambda x: x["groupVersion"]

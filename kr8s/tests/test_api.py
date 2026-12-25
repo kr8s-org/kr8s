@@ -1,14 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import importlib
+import json
 import queue
 import sys
 import threading
+import uuid
 import warnings
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock, patch
 
 import anyio
+import httpx
 import pytest
 from packaging.version import parse as parse_version
 
@@ -64,6 +67,13 @@ async def create_delete_crd(spec):
         await example.create()
     while not await example.exists():
         await anyio.sleep(0.1)
+    # Discovery lists the new resource only once the CRD is Established.
+    while not any(
+        c["type"] == "Established" and c["status"] == "True"
+        for c in (example.raw.get("status") or {}).get("conditions") or []
+    ):
+        await anyio.sleep(0.1)
+        await example.refresh()
 
     # Check that the CRD gets returned
     assert example in [
@@ -180,6 +190,31 @@ async def test_version() -> None:
 def test_helper_version() -> None:
     version = kr8s.version()
     assert "major" in version
+
+
+@pytest.mark.parametrize("path", ["/readyz", "/livez", "/healthz"])
+async def test_call_api_health_endpoint(path) -> None:
+    # The API server answers 404 for these paths with a trailing slash.
+    api = await kr8s.asyncio.api()
+    async with api.call_api("GET", version="", base=path) as response:
+        assert response.text == "ok"
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({"version": "", "base": "/readyz"}, "/readyz"),
+        ({"version": "v1"}, "/api/v1"),
+        ({"version": "v1", "url": "pods"}, "/api/v1/pods"),
+        (
+            {"version": "apps/v1", "namespace": "ns", "url": "deployments"},
+            "/apis/apps/v1/namespaces/ns/deployments",
+        ),
+    ],
+)
+async def test_construct_url(kwargs, expected) -> None:
+    api = await kr8s.asyncio.api()
+    assert api._construct_url(**kwargs) == expected
 
 
 async def test_concurrent_api_creation() -> None:
@@ -375,9 +410,369 @@ async def test_api_resources_cache(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level("INFO")
     api = await kr8s.asyncio.api()
     await api.api_resources()
-    assert caplog.text.count('/apis/ "HTTP/1.1 200 OK"') == 1
+    assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
     await api.api_resources()
-    assert caplog.text.count('/apis/ "HTTP/1.1 200 OK"') == 1
+    assert caplog.text.count('/apis "HTTP/1.1 200 OK"') == 1
+
+
+@contextmanager
+def discovery_requests():
+    send = httpx.AsyncClient.send
+    paths = []
+
+    async def counting_send(self, request, **kwargs):
+        if request.url.path in ("/api", "/apis"):
+            paths.append(request.url.path)
+        return await send(self, request, **kwargs)
+
+    with patch.object(httpx.AsyncClient, "send", counting_send):
+        yield paths
+
+
+async def test_api_resources_concurrent_lookups() -> None:
+    api = await kr8s.asyncio.api()
+    with discovery_requests() as paths:
+        async with anyio.create_task_group() as tg:
+            for _ in range(5):
+                tg.start_soon(api.lookup_kind, "pods")
+    assert paths == ["/api", "/apis"]
+
+
+async def test_api_resources_cache_per_server() -> None:
+    api = await kr8s.asyncio.api()
+    other = await kr8s.asyncio.api(namespace="kube-system")
+    assert api is not other
+    with discovery_requests() as paths:
+        for _ in range(2):
+            await api.api_resources()
+            await other.api_resources()
+    assert paths == ["/api", "/apis"]
+
+    # The cache key is the server, so this stands for a second cluster.
+    other.auth.server += "/"
+    with discovery_requests() as paths:
+        for _ in range(2):
+            await api.api_resources()
+            await other.api_resources()
+    assert paths == ["/api", "/apis"]
+
+
+async def test_api_resources_cache_without_server() -> None:
+    api = await kr8s.asyncio.api()
+    server = api.auth.server
+    fetch = api.async_api_resources_uncached
+
+    async def fetch_during_reauthenticate():
+        # reauthenticate() empties the server while it reloads the credentials.
+        api.auth.server = ""
+        return await fetch()
+
+    with patch.object(api, "async_api_resources_uncached", fetch_during_reauthenticate):
+        await api.api_resources()
+    assert list(api._api_resources_cache) == [server]
+    api._api_resources_cache.clear()
+
+    with discovery_requests() as paths:
+        for _ in range(2):
+            assert await api.api_resources()
+    assert paths == ["/api", "/apis"] * 2
+    assert not api._api_resources_cache
+
+
+async def test_api_resources_cache_between_helper_calls() -> None:
+    with discovery_requests() as paths:
+        for _ in range(3):
+            assert [node async for node in kr8s.asyncio.get("nodes")]
+            assert list(kr8s.get("nodes"))
+    assert paths == ["/api", "/apis"]
+
+
+async def test_lookup_kind_miss_fetches_once() -> None:
+    api = await kr8s.asyncio.api()
+    with discovery_requests() as paths:
+        for _ in range(2):
+            with pytest.raises(ValueError, match="not found"):
+                await api.lookup_kind("nonexistentkind")
+    # The first lookup fills the cache and uses that fresh list. The second one fetches again.
+    assert paths == ["/api", "/apis"] * 2
+
+
+async def test_lookup_kind_concurrent_misses() -> None:
+    api = await kr8s.asyncio.api()
+    await api.api_resources()
+
+    async def lookup_missing():
+        with pytest.raises(ValueError, match="not found"):
+            await api.lookup_kind("nonexistentkind")
+
+    with discovery_requests() as paths:
+        async with anyio.create_task_group() as tg:
+            for _ in range(5):
+                tg.start_soon(lookup_missing)
+    assert paths == ["/api", "/apis"]
+
+
+async def test_lookup_kind_retry_uses_fetch_started_during_lookup() -> None:
+    api = await kr8s.asyncio.api()
+    await api.api_resources()
+    api_resources = api.async_api_resources
+
+    async def stale_copy_after_fetch():
+        # Another caller fetches after this lookup began.
+        await api._async_api_resources_since(api._next_api_resources_generation())
+        return list(await api_resources())
+
+    with patch.object(api, "async_api_resources", stale_copy_after_fetch):
+        with discovery_requests() as paths:
+            with pytest.raises(ValueError, match="not found"):
+                await api.lookup_kind("nonexistentkind")
+    assert paths == ["/api", "/apis"]
+
+
+async def test_lookup_kind_miss_skips_fetch_started_before() -> None:
+    api = await kr8s.asyncio.api()
+    await api.api_resources()
+    fetch = api.async_api_resources_uncached
+    started = anyio.Event()
+    appeared = anyio.Event()
+    fetches = 0
+
+    async def fetch_then_add_kind():
+        nonlocal fetches
+        fetches += 1
+        resources = await fetch()
+        if fetches == 1:
+            started.set()
+            # This fetch read the server before the new kind existed.
+            await appeared.wait()
+            return resources
+        gizmo = {
+            "version": "gizmo.example.com/v1",
+            "name": "gizmos",
+            "singularName": "gizmo",
+            "kind": "Gizmo",
+            "namespaced": False,
+            "verbs": [],
+        }
+        return [*resources, gizmo]
+
+    async def lookup_missing():
+        with pytest.raises(ValueError, match="not found"):
+            await api.lookup_kind("nonexistentkind")
+
+    with patch.object(api, "async_api_resources_uncached", fetch_then_add_kind):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(lookup_missing)
+            await started.wait()
+            # The kind appears while the first fetch runs, before this lookup starts.
+            appeared.set()
+            assert await api.lookup_kind("gizmos.gizmo.example.com") == (
+                "gizmo.gizmo.example.com/v1",
+                "gizmos",
+                False,
+            )
+    assert fetches == 2
+
+
+async def test_lookup_kind_miss_caches_new_kind() -> None:
+    api = await kr8s.asyncio.api()
+    await api.api_resources()
+    group = f"kr8s{uuid.uuid4().hex[:10]}.example.com"
+    crd = await kr8s.asyncio.objects.CustomResourceDefinition(
+        {
+            "metadata": {"name": f"gizmos.{group}"},
+            "spec": {
+                "group": group,
+                "scope": "Cluster",
+                "names": {"plural": "gizmos", "singular": "gizmo", "kind": "Gizmo"},
+                "versions": [
+                    {
+                        "name": "v1",
+                        "served": True,
+                        "storage": True,
+                        "schema": {"openAPIV3Schema": {"type": "object"}},
+                    }
+                ],
+            },
+        }
+    )
+    await crd.create()
+    try:
+        with anyio.fail_after(60):
+            while not any(
+                r["version"] == f"{group}/v1"
+                for r in await api.async_api_resources_uncached()
+            ):
+                await anyio.sleep(0.5)  # pragma: no cover
+
+        with discovery_requests() as paths:
+            for _ in range(2):
+                assert await api.lookup_kind(f"gizmos.{group}") == (
+                    f"gizmo.{group}/v1",
+                    "gizmos",
+                    False,
+                )
+        assert paths == ["/api", "/apis"]
+    finally:
+        await crd.delete()
+        # Other tests read each listed group version, so wait until /apis drops it.
+        with anyio.fail_after(60):
+            while f"{group}/v1" in [v async for v in api.api_versions()]:
+                await anyio.sleep(0.5)  # pragma: no cover
+
+
+async def test_api_resources_aggregated_discovery() -> None:
+    api = await kr8s.asyncio.api()
+    send = httpx.AsyncClient.send
+    paths = []
+
+    async def counting_send(self, request, **kwargs):
+        paths.append(request.url.path)
+        return await send(self, request, **kwargs)
+
+    async def legacy_send(self, request, **kwargs):
+        request.headers["Accept"] = "application/json"
+        return await counting_send(self, request, **kwargs)
+
+    with patch.object(httpx.AsyncClient, "send", counting_send):
+        aggregated = await api.async_api_resources_uncached()
+    assert paths == ["/api", "/apis"]
+
+    paths.clear()
+    with patch.object(httpx.AsyncClient, "send", legacy_send):
+        legacy = await api.async_api_resources_uncached()
+    assert len(paths) > 2
+
+    # Other tests may add CRDs at the same time, so compare the built-in groups only.
+    # The per group version format also has storageVersionHash, aggregated discovery does not.
+    def builtin(group):
+        return "." not in group or group.endswith(".k8s.io")
+
+    def builtin_resources(resources):
+        return [
+            {k: v for k, v in r.items() if k != "storageVersionHash"}
+            for r in resources
+            if builtin(r["version"].rpartition("/")[0])
+        ]
+
+    assert builtin_resources(aggregated) == builtin_resources(legacy)
+    assert {r["version"] for r in builtin_resources(aggregated)} >= {
+        "v1",
+        "apps/v1",
+        "autoscaling/v1",
+        "autoscaling/v2",
+    }
+
+
+def _discovery_response(request, body, content_type="application/json"):
+    return httpx.Response(
+        200,
+        content=json.dumps(body),
+        headers={"content-type": content_type},
+        request=request,
+    )
+
+
+async def test_api_resources_legacy_discovery() -> None:
+    api = await kr8s.asyncio.api()
+    bodies = {
+        "/api": {"kind": "APIVersions", "versions": ["v1"]},
+        "/api/v1": {
+            "resources": [
+                {"name": "pods", "singularName": "pod", "namespaced": True},
+                {"name": "pods/log", "singularName": "", "namespaced": True},
+            ]
+        },
+        "/apis": {
+            "kind": "APIGroupList",
+            "groups": [
+                {
+                    "name": "example.com",
+                    "versions": [
+                        {"groupVersion": "example.com/v1", "version": "v1"},
+                        {"groupVersion": "example.com/v2", "version": "v2"},
+                    ],
+                },
+            ],
+        },
+        "/apis/example.com/v1": {"resources": [{"name": "foos", "namespaced": False}]},
+        "/apis/example.com/v2": {"resources": [{"name": "foos", "namespaced": True}]},
+    }
+
+    async def send(self, request, **kwargs):
+        return _discovery_response(request, bodies[request.url.path])
+
+    with patch.object(httpx.AsyncClient, "send", send):
+        resources = await api.async_api_resources_uncached()
+    assert resources == [
+        {"version": "v1", "name": "pods", "singularName": "pod", "namespaced": True},
+        {"version": "example.com/v1", "name": "foos", "namespaced": False},
+        {"version": "example.com/v2", "name": "foos", "namespaced": True},
+    ]
+
+
+async def test_api_resources_aggregated_discovery_stale(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger="kr8s")
+    api = await kr8s.asyncio.api()
+    aggregated = "application/json; g=apidiscovery.k8s.io;as=APIGroupDiscoveryList;v=v2"
+
+    def foos(scope, **extra):
+        return {
+            "resource": "foos",
+            "responseKind": {"group": "", "version": "", "kind": "Foo"},
+            "scope": scope,
+            "singularResource": "foo",
+            "verbs": ["get"],
+            **extra,
+        }
+
+    bodies = {
+        "/api": {"kind": "APIGroupDiscoveryList", "items": []},
+        "/apis": {
+            "kind": "APIGroupDiscoveryList",
+            "items": [
+                {
+                    "metadata": {"name": "example.com"},
+                    "versions": [
+                        {
+                            "version": "v2",
+                            "freshness": "Stale",
+                            "resources": [foos("Namespaced")],
+                        },
+                        {
+                            "version": "v1",
+                            "freshness": "Current",
+                            "resources": [
+                                foos("Cluster", shortNames=["fo"], categories=["all"]),
+                                {"resource": "bars", "responseKind": {}},
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+    }
+
+    async def send(self, request, **kwargs):
+        return _discovery_response(request, bodies[request.url.path], aggregated)
+
+    with patch.object(httpx.AsyncClient, "send", send):
+        resources = await api.async_api_resources_uncached()
+    assert "Skipping stale API group version example.com/v2" in caplog.text
+    assert resources == [
+        {
+            "version": "example.com/v1",
+            "name": "foos",
+            "singularName": "foo",
+            "namespaced": False,
+            "kind": "Foo",
+            "verbs": ["get"],
+            "shortNames": ["fo"],
+            "categories": ["all"],
+        }
+    ]
 
 
 async def test_api_timeout() -> None:
