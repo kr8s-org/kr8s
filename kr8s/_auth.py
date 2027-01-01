@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
+# SPDX-FileCopyrightText: Copyright (c) 2023-2027, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ _OIDC_EXPIRY_DELTA = 10
 
 
 def _is_jwt_expired(
-    token: Optional[str], expiry_delta: int = _OIDC_EXPIRY_DELTA
+    token: str | None, expiry_delta: int = _OIDC_EXPIRY_DELTA
 ) -> bool:
     """Return True if a JWT is missing, malformed, or expiring within ``expiry_delta`` seconds."""
     if not isinstance(token, str) or not token:
@@ -61,26 +61,26 @@ class KubeAuth:
 
     def __init__(
         self,
-        kubeconfig: Optional[PathType] = None,
-        url: Optional[str] = None,
-        serviceaccount: Optional[str] = None,
-        namespace: Optional[str] = None,
-        context: Optional[str] = None,
+        kubeconfig: PathType | None = None,
+        url: str | None = None,
+        serviceaccount: str | None = None,
+        namespace: str | None = None,
+        context: str | None = None,
     ) -> None:
         self.server: str = ""
-        self.client_cert_file: Optional[PathType] = None
-        self.client_key_file: Optional[PathType] = None
-        self.server_ca_file: Optional[PathType] = None
-        self.token: Optional[str] = None
-        self._namespace: Optional[str] = namespace
+        self.client_cert_file: PathType | None = None
+        self.client_key_file: PathType | None = None
+        self.server_ca_file: PathType | None = None
+        self.token: str | None = None
+        self._namespace: str | None = namespace
         self.active_context: str = ""
         self.kubeconfig: KubeConfigSet
-        self.tls_server_name: Optional[str] = None
+        self.tls_server_name: str | None = None
         self._url: str = ""
         if url:
             self._url = url
         self._insecure_skip_tls_verify: bool = False
-        self._use_context: Optional[str] = context
+        self._use_context: str | None = context
         self._context: dict = {}
         self._cluster: dict = {}
         self._user: dict = {}
@@ -89,7 +89,7 @@ class KubeAuth:
             if serviceaccount is not None
             else "/var/run/secrets/kubernetes.io/serviceaccount"
         )
-        self._kubeconfig_path_or_dict: Union[dict, PathType]
+        self._kubeconfig_path_or_dict: dict | PathType
         if kubeconfig:
             self._kubeconfig_path_or_dict = kubeconfig
         else:
@@ -158,7 +158,7 @@ class KubeAuth:
         self._namespace = value
 
     @property
-    def proxy(self) -> Optional[str]:
+    def proxy(self) -> str | None:
         if "proxy-url" in self._cluster:
             return self._cluster["proxy-url"]
         return None
@@ -396,8 +396,8 @@ class KubeAuth:
         if client_secret is not None and not isinstance(client_secret, str):
             raise ValueError("OIDC 'client-secret' must be a string")
 
-        ca_temp_path: Optional[str] = None
-        verify: Union[bool, ssl.SSLContext] = True
+        ca_temp_path: str | None = None
+        verify: bool | ssl.SSLContext = True
         try:
             ca_data = oidc_config.get("idp-certificate-authority-data")
             if ca_data is not None and not isinstance(ca_data, str):
@@ -503,7 +503,7 @@ class KubeAuth:
         self.token = new_id_token
         await self._save_oidc_tokens(new_id_token, new_refresh_token)
 
-    def _kubeconfig_path_for_user(self, user_name: Optional[str]) -> Optional[PathType]:
+    def _kubeconfig_path_for_user(self, user_name: str | None) -> PathType | None:
         """Return the file path for the winning ``user_name`` entry, if backed by a file."""
         if user_name:
             for config in reversed(self.kubeconfig._configs):
@@ -513,7 +513,7 @@ class KubeAuth:
         return getattr(self.kubeconfig._configs[0], "path", None)
 
     async def _save_oidc_tokens(
-        self, id_token: str, refresh_token: Optional[str] = None
+        self, id_token: str, refresh_token: str | None = None
     ) -> None:
         """Persist refreshed OIDC tokens to the backing kubeconfig file if applicable."""
         user_name = self._context.get("user")
