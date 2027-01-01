@@ -1,15 +1,21 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
+# SPDX-FileCopyrightText: Copyright (c) 2023-2027, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
+from __future__ import annotations
+
 import base64
+import binascii
 import ipaddress
 import json
 import logging
+import math
 import os
 import pathlib
 import ssl
-from typing import Optional, Union
+import time
+from urllib.parse import urlparse
 
 import anyio
+import httpx
 
 from ._async_utils import NamedTemporaryFile, check_output
 from ._config import KubeConfigSet
@@ -17,32 +23,61 @@ from ._types import PathType
 
 logger = logging.getLogger(__name__)
 
+_OIDC_EXPIRY_DELTA = 10
+
+
+def _is_jwt_expired(token: str | None, expiry_delta: int = _OIDC_EXPIRY_DELTA) -> bool:
+    """Return True if a JWT is missing, malformed, or expiring within ``expiry_delta`` seconds."""
+    if not isinstance(token, str) or not token:
+        return True
+    parts = token.split(".")
+    if len(parts) != 3:
+        return True
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        payload = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
+    except (ValueError, binascii.Error):
+        return True
+    if not isinstance(payload, dict):
+        return True
+    exp = payload.get("exp")
+    if exp is None:
+        return False
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return True
+    try:
+        if not math.isfinite(exp):
+            return True
+    except OverflowError:
+        return True
+    return time.time() >= exp - expiry_delta
+
 
 class KubeAuth:
     """Load kubernetes auth from kubeconfig, service account, or url."""
 
     def __init__(
         self,
-        kubeconfig: Optional[PathType] = None,
-        url: Optional[str] = None,
-        serviceaccount: Optional[str] = None,
-        namespace: Optional[str] = None,
-        context: Optional[str] = None,
+        kubeconfig: PathType | None = None,
+        url: str | None = None,
+        serviceaccount: str | None = None,
+        namespace: str | None = None,
+        context: str | None = None,
     ) -> None:
         self.server: str = ""
-        self.client_cert_file: Optional[PathType] = None
-        self.client_key_file: Optional[PathType] = None
-        self.server_ca_file: Optional[PathType] = None
-        self.token: Optional[str] = None
-        self._namespace: Optional[str] = namespace
+        self.client_cert_file: PathType | None = None
+        self.client_key_file: PathType | None = None
+        self.server_ca_file: PathType | None = None
+        self.token: str | None = None
+        self._namespace: str | None = namespace
         self.active_context: str = ""
         self.kubeconfig: KubeConfigSet
-        self.tls_server_name: Optional[str] = None
+        self.tls_server_name: str | None = None
         self._url: str = ""
         if url:
             self._url = url
         self._insecure_skip_tls_verify: bool = False
-        self._use_context: Optional[str] = context
+        self._use_context: str | None = context
         self._context: dict = {}
         self._cluster: dict = {}
         self._user: dict = {}
@@ -51,7 +86,7 @@ class KubeAuth:
             if serviceaccount is not None
             else "/var/run/secrets/kubernetes.io/serviceaccount"
         )
-        self._kubeconfig_path_or_dict: Union[dict, PathType]
+        self._kubeconfig_path_or_dict: dict | PathType
         if kubeconfig:
             self._kubeconfig_path_or_dict = kubeconfig
         else:
@@ -59,6 +94,7 @@ class KubeAuth:
                 "KUBECONFIG", "~/.kube/config"
             )
 
+        self._oidc_token_cache: dict[tuple[str, str, str], dict[str, str]] = {}
         self.__auth_lock: anyio.Lock = anyio.Lock()
 
     def __await__(self):
@@ -119,7 +155,7 @@ class KubeAuth:
         self._namespace = value
 
     @property
-    def proxy(self) -> Optional[str]:
+    def proxy(self) -> str | None:
         if "proxy-url" in self._cluster:
             return self._cluster["proxy-url"]
         return None
@@ -261,13 +297,12 @@ class KubeAuth:
                 "kr8s doesn't not support this Kubernetes version"
             )
         if "auth-provider" in self._user:
-            if p := self._user["auth-provider"]["name"] != "oidc":
+            if (p := self._user["auth-provider"]["name"]) != "oidc":
                 raise ValueError(
                     f"auth-provider {p} was deprecated in Kubernetes 1.21 "
                     "and is not supported by kr8s"
                 )
-            # TODO: Handle refreshing OIDC token if missing or expired
-            self.token = self._user["auth-provider"]["config"]["id-token"]
+            await self._load_oidc_token()
 
     async def _load_service_account(self) -> None:
         """Load credentials from service account."""
@@ -293,6 +328,214 @@ class KubeAuth:
                 os.path.join(self._serviceaccount, "namespace")
             ) as f:
                 self.namespace = await f.read()
+
+    async def _load_oidc_token(self) -> None:
+        """Load the OIDC ID token, refreshing it if expired and a refresh token is present."""
+        raw_oidc_config = self._user["auth-provider"].get("config")
+        if raw_oidc_config is None:
+            oidc_config: dict = {}
+        elif isinstance(raw_oidc_config, dict):
+            oidc_config = raw_oidc_config
+        else:
+            raise ValueError("OIDC auth-provider 'config' must be a mapping")
+        user_name = self._context.get("user")
+        issuer_url = oidc_config.get("idp-issuer-url")
+        client_id = oidc_config.get("client-id")
+        id_token = oidc_config.get("id-token")
+        disk_refresh_token = oidc_config.get("refresh-token")
+        refresh_token = disk_refresh_token
+        cache_key = (
+            (user_name, issuer_url, client_id)
+            if isinstance(user_name, str)
+            and user_name
+            and isinstance(issuer_url, str)
+            and isinstance(client_id, str)
+            else None
+        )
+        cached = self._oidc_token_cache.get(cache_key) if cache_key else None
+        if (
+            cached
+            and cached.get("source-refresh-token") == refresh_token
+            and _is_jwt_expired(id_token)
+        ):
+            id_token = cached["id-token"]
+            refresh_token = cached.get("refresh-token", refresh_token)
+
+        if not refresh_token or not _is_jwt_expired(id_token):
+            if not isinstance(id_token, str) or not id_token:
+                raise ValueError("OIDC auth-provider config is missing 'id-token'")
+            self.token = id_token
+            return
+
+        if not issuer_url or not client_id:
+            if not isinstance(id_token, str) or not id_token:
+                raise ValueError("OIDC auth-provider config is missing 'id-token'")
+            self.token = id_token
+            return
+
+        parsed_issuer = urlparse(issuer_url) if isinstance(issuer_url, str) else None
+        if (
+            parsed_issuer is None
+            or parsed_issuer.scheme != "https"
+            or not parsed_issuer.netloc
+            or not parsed_issuer.hostname
+            or parsed_issuer.query
+            or parsed_issuer.fragment
+            or parsed_issuer.username is not None
+            or parsed_issuer.password is not None
+        ):
+            raise ValueError("OIDC 'idp-issuer-url' must be a valid HTTPS URL")
+        if not isinstance(client_id, str):
+            raise ValueError("OIDC 'client-id' must be a string")
+        if not isinstance(refresh_token, str):
+            raise ValueError("OIDC 'refresh-token' must be a string")
+        client_secret = oidc_config.get("client-secret")
+        if client_secret is not None and not isinstance(client_secret, str):
+            raise ValueError("OIDC 'client-secret' must be a string")
+
+        ca_temp_path: str | None = None
+        verify: bool | ssl.SSLContext = True
+        try:
+            ca_data = oidc_config.get("idp-certificate-authority-data")
+            if ca_data is not None and not isinstance(ca_data, str):
+                raise ValueError(
+                    "OIDC 'idp-certificate-authority-data' must be a string"
+                )
+            if ca_data:
+                raw_ca = (
+                    ca_data.encode()
+                    if "-----" in ca_data
+                    else base64.b64decode(ca_data)
+                )
+                async with NamedTemporaryFile(delete=False) as ca_fh:
+                    ca_temp_path = str(ca_fh)
+                    await ca_fh.write_bytes(raw_ca)
+                verify = ssl.create_default_context(cafile=ca_temp_path)
+            elif ca_file := oidc_config.get("idp-certificate-authority"):
+                if not isinstance(ca_file, str):
+                    raise ValueError(
+                        "OIDC 'idp-certificate-authority' must be a string"
+                    )
+                ca_path = anyio.Path(ca_file)
+                if not await ca_path.exists():
+                    base_path = self._kubeconfig_path_for_user(user_name)
+                    if base_path is None:
+                        raise FileNotFoundError(
+                            f"OIDC certificate authority file not found: {ca_file}"
+                        )
+                    ca_path = anyio.Path(base_path).parent / ca_path
+                verify = ssl.create_default_context(cafile=str(ca_path))
+
+            expected_issuer = issuer_url.rstrip("/")
+            discovery_url = f"{expected_issuer}/.well-known/openid-configuration"
+            async with httpx.AsyncClient(verify=verify) as client:
+                discovery_resp = await client.get(discovery_url)
+                discovery_resp.raise_for_status()
+                discovery_data = discovery_resp.json()
+                if not isinstance(discovery_data, dict):
+                    raise ValueError("OIDC discovery document must be a JSON object")
+                discovered_issuer = discovery_data.get("issuer")
+                if (
+                    not isinstance(discovered_issuer, str)
+                    or discovered_issuer.rstrip("/") != expected_issuer
+                ):
+                    raise ValueError(
+                        "OIDC discovery document 'issuer' does not match 'idp-issuer-url'"
+                    )
+                token_endpoint = discovery_data.get("token_endpoint")
+                if not isinstance(token_endpoint, str) or not token_endpoint:
+                    raise ValueError(
+                        "OIDC discovery document did not contain a valid HTTPS 'token_endpoint'"
+                    )
+                parsed_token_ep = urlparse(token_endpoint)
+                if (
+                    parsed_token_ep.scheme != "https"
+                    or not parsed_token_ep.netloc
+                    or not parsed_token_ep.hostname
+                    or parsed_token_ep.fragment
+                    or parsed_token_ep.username is not None
+                    or parsed_token_ep.password is not None
+                ):
+                    raise ValueError(
+                        "OIDC discovery document did not contain a valid HTTPS 'token_endpoint'"
+                    )
+
+                data = {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                }
+                if client_secret:
+                    data["client_secret"] = client_secret
+
+                token_resp = await client.post(token_endpoint, data=data)
+                token_resp.raise_for_status()
+                tokens = token_resp.json()
+        finally:
+            if ca_temp_path is not None:
+                try:
+                    os.unlink(ca_temp_path)
+                except OSError:
+                    pass
+
+        new_id_token = tokens.get("id_token") if isinstance(tokens, dict) else None
+        if not isinstance(new_id_token, str) or not new_id_token:
+            raise ValueError("OIDC token refresh response did not contain 'id_token'")
+
+        oidc_config["id-token"] = new_id_token
+        raw_refresh_token = tokens.get("refresh_token")
+        new_refresh_token = (
+            raw_refresh_token
+            if isinstance(raw_refresh_token, str) and raw_refresh_token
+            else None
+        )
+        if new_refresh_token:
+            oidc_config["refresh-token"] = new_refresh_token
+        if cache_key is not None and isinstance(disk_refresh_token, str):
+            self._oidc_token_cache[cache_key] = {
+                "id-token": new_id_token,
+                "source-refresh-token": disk_refresh_token,
+                "refresh-token": new_refresh_token or refresh_token,
+            }
+        self.token = new_id_token
+        await self._save_oidc_tokens(new_id_token, new_refresh_token)
+
+    def _kubeconfig_path_for_user(self, user_name: str | None) -> PathType | None:
+        """Return the file path for the winning ``user_name`` entry, if backed by a file."""
+        if user_name:
+            for config in reversed(self.kubeconfig._configs):
+                for entry in reversed(config.users or ()):
+                    if entry.get("name") == user_name:
+                        return getattr(config, "path", None)
+        return getattr(self.kubeconfig._configs[0], "path", None)
+
+    async def _save_oidc_tokens(
+        self, id_token: str, refresh_token: str | None = None
+    ) -> None:
+        """Persist refreshed OIDC tokens to the backing kubeconfig file if applicable."""
+        user_name = self._context.get("user")
+        if not user_name:
+            return
+        for config in reversed(self.kubeconfig._configs):
+            for entry in reversed(config.users or ()):
+                if entry.get("name") == user_name:
+                    user_cfg = entry.get("user") or {}
+                    auth_provider = user_cfg.get("auth-provider") or {}
+                    if auth_provider.get("name") == "oidc":
+                        cfg = auth_provider.setdefault("config", {})
+                        cfg["id-token"] = id_token
+                        if refresh_token:
+                            cfg["refresh-token"] = refresh_token
+                        if getattr(config, "path", None):
+                            try:
+                                await config.save()
+                            except OSError as exc:
+                                logger.warning(
+                                    "Could not persist refreshed OIDC token to %s: %s",
+                                    config.path,
+                                    exc,
+                                )
+                    return
 
     @staticmethod
     def _format_server_address(host, port):

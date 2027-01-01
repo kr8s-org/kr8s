@@ -1,12 +1,16 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, Kr8s Developers (See LICENSE for list)
+# SPDX-FileCopyrightText: Copyright (c) 2023-2027, Kr8s Developers (See LICENSE for list)
 # SPDX-License-Identifier: BSD 3-Clause License
 import base64
+import json
 import os
 import ssl
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
@@ -529,3 +533,502 @@ def test_namespace_with_url_sync(k8s_cluster, ns):
         api = kr8s.api(kubeconfig=f.name, url=server_url)
         assert api.namespace == ns
         assert api.auth.server == server_url
+
+
+def _make_jwt(payload: object) -> str:
+    """Build an unsigned test JWT with the given payload."""
+    header = (
+        base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode()
+    )
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
+    return f"{header}.{body}.sig"
+
+
+def _make_oidc_kubeconfig(
+    id_token: Optional[str] = None,
+    refresh_token: Optional[str] = None,
+    client_id: Optional[str] = "test-client",
+    issuer_url: Optional[str] = "https://issuer.example.com/",
+    client_secret: Optional[str] = None,
+    ca_file: Optional[str] = None,
+    ca_data: Optional[str] = None,
+) -> dict:
+    config: dict[str, str] = {}
+    if client_id is not None:
+        config["client-id"] = client_id
+    if issuer_url is not None:
+        config["idp-issuer-url"] = issuer_url
+    if id_token is not None:
+        config["id-token"] = id_token
+    if refresh_token is not None:
+        config["refresh-token"] = refresh_token
+    if client_secret is not None:
+        config["client-secret"] = client_secret
+    if ca_file is not None:
+        config["idp-certificate-authority"] = ca_file
+    if ca_data is not None:
+        config["idp-certificate-authority-data"] = ca_data
+    return {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": "oidc-ctx",
+        "clusters": [
+            {"name": "oidc-cluster", "cluster": {"server": "https://k8s.example.com"}}
+        ],
+        "contexts": [
+            {
+                "name": "oidc-ctx",
+                "context": {"cluster": "oidc-cluster", "user": "oidc-user"},
+            }
+        ],
+        "users": [
+            {
+                "name": "oidc-user",
+                "user": {"auth-provider": {"name": "oidc", "config": config}},
+            }
+        ],
+    }
+
+
+def _mock_httpx_client(
+    token_payload: dict,
+    discovery_payload: Optional[dict] = None,
+):
+    discovery_resp = MagicMock()
+    discovery_resp.json.return_value = (
+        {
+            "issuer": "https://issuer.example.com",
+            "token_endpoint": "https://issuer.example.com/oauth/token",
+        }
+        if discovery_payload is None
+        else discovery_payload
+    )
+    discovery_resp.raise_for_status = MagicMock()
+
+    token_resp = MagicMock()
+    token_resp.json.return_value = token_payload
+    token_resp.raise_for_status = MagicMock()
+
+    client = AsyncMock()
+    client.get = AsyncMock(return_value=discovery_resp)
+    client.post = AsyncMock(return_value=token_resp)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    return client
+
+
+async def test_oidc_valid_token_no_refresh():
+    valid_token = _make_jwt({"exp": time.time() + 3600})
+    kc = _make_oidc_kubeconfig(id_token=valid_token, refresh_token="refresh-1")
+
+    with patch("kr8s._auth.httpx.AsyncClient") as mock_client_cls:
+        auth = await KubeAuth(kubeconfig=kc)
+
+    assert auth.token == valid_token
+    mock_client_cls.assert_not_called()
+
+
+async def test_oidc_expired_token_without_refresh_token():
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    kc = _make_oidc_kubeconfig(id_token=expired_token, refresh_token=None)
+
+    with patch("kr8s._auth.httpx.AsyncClient") as mock_client_cls:
+        auth = await KubeAuth(kubeconfig=kc)
+
+    assert auth.token == expired_token
+    mock_client_cls.assert_not_called()
+
+
+async def test_oidc_missing_issuer_or_client_id_no_refresh():
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    kc_no_issuer = _make_oidc_kubeconfig(
+        id_token=expired_token, refresh_token="refresh-1", issuer_url=None
+    )
+    kc_no_client = _make_oidc_kubeconfig(
+        id_token=expired_token, refresh_token="refresh-1", client_id=None
+    )
+
+    with patch("kr8s._auth.httpx.AsyncClient") as mock_client_cls:
+        auth1 = await KubeAuth(kubeconfig=kc_no_issuer)
+        auth2 = await KubeAuth(kubeconfig=kc_no_client)
+
+    assert auth1.token == expired_token
+    assert auth2.token == expired_token
+    mock_client_cls.assert_not_called()
+
+
+async def test_oidc_refresh_expired_token_persists_to_file(tmp_path):
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    kc_path = tmp_path / "kubeconfig"
+    kc_path.write_text(
+        yaml.safe_dump(
+            _make_oidc_kubeconfig(id_token=expired_token, refresh_token="old-refresh")
+        )
+    )
+    mock_client = _mock_httpx_client(
+        {"id_token": new_token, "refresh_token": "new-refresh"}
+    )
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        auth = await KubeAuth(kubeconfig=str(kc_path))
+
+    assert auth.token == new_token
+    mock_client.get.assert_awaited_once_with(
+        "https://issuer.example.com/.well-known/openid-configuration"
+    )
+    mock_client.post.assert_awaited_once_with(
+        "https://issuer.example.com/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": "old-refresh",
+            "client_id": "test-client",
+        },
+    )
+    saved = yaml.safe_load(kc_path.read_text())
+    saved_cfg = saved["users"][0]["user"]["auth-provider"]["config"]
+    assert saved_cfg["id-token"] == new_token
+    assert saved_cfg["refresh-token"] == "new-refresh"
+
+
+async def test_oidc_refresh_persists_to_winning_multi_kubeconfig_and_duplicate_user(
+    tmp_path,
+):
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    new_token = _make_jwt({"exp": time.time() + 3600})
+
+    kc1_path = tmp_path / "kc1.yaml"
+    kc2_path = tmp_path / "kc2.yaml"
+    kc1 = _make_oidc_kubeconfig(id_token=expired_token, refresh_token="r-first")
+    kc2 = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "users": [
+            {
+                "name": "oidc-user",
+                "user": {
+                    "auth-provider": {
+                        "name": "oidc",
+                        "config": {
+                            "client-id": "test-client",
+                            "idp-issuer-url": "https://issuer.example.com/",
+                            "id-token": expired_token,
+                            "refresh-token": "r-dup-first",
+                        },
+                    }
+                },
+            },
+            {
+                "name": "oidc-user",
+                "user": {
+                    "auth-provider": {
+                        "name": "oidc",
+                        "config": {
+                            "client-id": "test-client",
+                            "idp-issuer-url": "https://issuer.example.com/",
+                            "id-token": expired_token,
+                            "refresh-token": "r-dup-last",
+                        },
+                    }
+                },
+            },
+        ],
+    }
+    kc1_path.write_text(yaml.safe_dump(kc1))
+    kc2_path.write_text(yaml.safe_dump(kc2))
+    mock_client = _mock_httpx_client({"id_token": new_token})
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        auth = await KubeAuth(kubeconfig=f"{kc1_path}:{kc2_path}")
+
+    assert auth.token == new_token
+    saved1 = yaml.safe_load(kc1_path.read_text())
+    saved2 = yaml.safe_load(kc2_path.read_text())
+    assert (
+        saved1["users"][0]["user"]["auth-provider"]["config"]["id-token"]
+        == expired_token
+    )
+    assert (
+        saved2["users"][0]["user"]["auth-provider"]["config"]["id-token"]
+        == expired_token
+    )
+    assert (
+        saved2["users"][1]["user"]["auth-provider"]["config"]["id-token"] == new_token
+    )
+
+
+async def test_oidc_refresh_within_expiry_delta():
+    expiring_soon = _make_jwt({"exp": time.time() + 5})
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    kc = _make_oidc_kubeconfig(id_token=expiring_soon, refresh_token="old-refresh")
+    mock_client = _mock_httpx_client({"id_token": new_token})
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        auth = await KubeAuth(kubeconfig=kc)
+
+    assert auth.token == new_token
+    mock_client.post.assert_awaited_once()
+    assert (
+        kc["users"][0]["user"]["auth-provider"]["config"]["refresh-token"]
+        == "old-refresh"
+    )
+
+
+async def test_oidc_refresh_missing_id_token():
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    kc = _make_oidc_kubeconfig(id_token=None, refresh_token="old-refresh")
+    mock_client = _mock_httpx_client({"id_token": new_token})
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        auth = await KubeAuth(kubeconfig=kc)
+
+    assert auth.token == new_token
+    mock_client.post.assert_awaited_once()
+
+
+async def test_oidc_refresh_with_client_secret_and_ca_data():
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    ca_pem = b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n"
+    ca_b64 = base64.b64encode(ca_pem).decode()
+    kc = _make_oidc_kubeconfig(
+        id_token=expired_token,
+        refresh_token="old-refresh",
+        client_secret="top-secret",
+        ca_data=ca_b64,
+    )
+    mock_client = _mock_httpx_client({"id_token": new_token})
+    created_ca_files: list[str] = []
+    created_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    def fake_ssl_context(*, cafile=None):
+        if cafile is not None:
+            created_ca_files.append(cafile)
+            assert Path(cafile).read_bytes() == ca_pem
+        return created_ctx
+
+    with patch(
+        "kr8s._auth.httpx.AsyncClient", return_value=mock_client
+    ) as mock_client_cls:
+        with patch(
+            "kr8s._auth.ssl.create_default_context", side_effect=fake_ssl_context
+        ):
+            auth = await KubeAuth(kubeconfig=kc)
+
+    assert auth.token == new_token
+    assert len(created_ca_files) == 1
+    assert not Path(created_ca_files[0]).exists()
+    mock_client_cls.assert_called_once_with(verify=created_ctx)
+    mock_client.post.assert_awaited_once_with(
+        "https://issuer.example.com/oauth/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": "old-refresh",
+            "client_id": "test-client",
+            "client_secret": "top-secret",
+        },
+    )
+
+
+async def test_oidc_refresh_with_relative_ca_file(tmp_path):
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    ca_path = tmp_path / "idp-ca.pem"
+    ca_path.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+    kc_path = tmp_path / "kubeconfig"
+    kc_path.write_text(
+        yaml.safe_dump(
+            _make_oidc_kubeconfig(
+                id_token=expired_token,
+                refresh_token="old-refresh",
+                ca_file="idp-ca.pem",
+            )
+        )
+    )
+    mock_client = _mock_httpx_client({"id_token": new_token})
+    created_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    with patch(
+        "kr8s._auth.httpx.AsyncClient", return_value=mock_client
+    ) as mock_client_cls:
+        with patch(
+            "kr8s._auth.ssl.create_default_context", return_value=created_ctx
+        ) as mock_ssl:
+            auth = await KubeAuth(kubeconfig=str(kc_path))
+
+    assert auth.token == new_token
+    mock_ssl.assert_called_once_with(cafile=str(ca_path))
+    mock_client_cls.assert_called_once_with(verify=created_ctx)
+
+
+async def test_oidc_refresh_missing_relative_ca_in_dict_kubeconfig():
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    kc = _make_oidc_kubeconfig(
+        id_token=expired_token,
+        refresh_token="old-refresh",
+        ca_file="missing-idp-ca.pem",
+    )
+
+    with pytest.raises(FileNotFoundError, match="missing-idp-ca.pem"):
+        await KubeAuth(kubeconfig=kc)
+
+
+async def test_oidc_refresh_missing_token_endpoint_raises():
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    kc = _make_oidc_kubeconfig(id_token=expired_token, refresh_token="old-refresh")
+    mock_client = _mock_httpx_client(
+        {"id_token": "unused"},
+        discovery_payload={"issuer": "https://issuer.example.com"},
+    )
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        with pytest.raises(ValueError, match="token_endpoint"):
+            await KubeAuth(kubeconfig=kc)
+
+
+async def test_oidc_token_without_exp_no_refresh():
+    no_exp_token = _make_jwt({"sub": "alice"})
+    kc = _make_oidc_kubeconfig(id_token=no_exp_token, refresh_token="refresh-1")
+
+    with patch("kr8s._auth.httpx.AsyncClient") as mock_client_cls:
+        auth = await KubeAuth(kubeconfig=kc)
+
+    assert auth.token == no_exp_token
+    mock_client_cls.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "not-a-jwt",
+        "a.!!!.c",
+        _make_jwt(["not", "a", "dict"]),
+        _make_jwt({"exp": True}),
+        _make_jwt({"exp": "soon"}),
+        _make_jwt({"exp": float("nan")}),
+        _make_jwt({"exp": 10**400}),
+    ],
+)
+async def test_oidc_malformed_or_invalid_exp_refreshes(bad_token):
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    kc = _make_oidc_kubeconfig(id_token=bad_token, refresh_token="old-refresh")
+    mock_client = _mock_httpx_client({"id_token": new_token})
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        auth = await KubeAuth(kubeconfig=kc)
+
+    assert auth.token == new_token
+    mock_client.post.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "token_payload",
+    [
+        {"access_token": "only-access"},
+        {"id_token": 123},
+        ["not-a-dict"],
+    ],
+)
+async def test_oidc_refresh_invalid_token_response_raises(token_payload):
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    kc = _make_oidc_kubeconfig(id_token=expired_token, refresh_token="old-refresh")
+    mock_client = _mock_httpx_client(token_payload)
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        with pytest.raises(ValueError, match="id_token"):
+            await KubeAuth(kubeconfig=kc)
+
+
+async def test_oidc_refresh_ignores_null_users_in_later_kubeconfig(tmp_path):
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    kc1_path = tmp_path / "kc1.yaml"
+    kc2_path = tmp_path / "kc2.yaml"
+    kc1_path.write_text(
+        yaml.safe_dump(
+            _make_oidc_kubeconfig(id_token=expired_token, refresh_token="old-refresh")
+        )
+    )
+    kc2_path.write_text(
+        yaml.safe_dump({"apiVersion": "v1", "kind": "Config", "users": None})
+    )
+    mock_client = _mock_httpx_client({"id_token": new_token})
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        auth = await KubeAuth(kubeconfig=f"{kc1_path}:{kc2_path}")
+
+    assert auth.token == new_token
+    saved1 = yaml.safe_load(kc1_path.read_text())
+    assert (
+        saved1["users"][0]["user"]["auth-provider"]["config"]["id-token"] == new_token
+    )
+
+
+async def test_oidc_refresh_rejects_non_https_issuer_and_token_endpoint():
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    kc_http_issuer = _make_oidc_kubeconfig(
+        id_token=expired_token,
+        refresh_token="old-refresh",
+        issuer_url="http://issuer.example.com",
+    )
+    with pytest.raises(ValueError, match="HTTPS"):
+        await KubeAuth(kubeconfig=kc_http_issuer)
+
+    kc_http_token_ep = _make_oidc_kubeconfig(
+        id_token=expired_token, refresh_token="old-refresh"
+    )
+    mock_client = _mock_httpx_client(
+        {"id_token": "unused"},
+        discovery_payload={
+            "issuer": "https://issuer.example.com",
+            "token_endpoint": "http://issuer.example.com/oauth/token",
+        },
+    )
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        with pytest.raises(ValueError, match="HTTPS"):
+            await KubeAuth(kubeconfig=kc_http_token_ep)
+
+
+async def test_oidc_refresh_rejects_mismatched_discovery_issuer():
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    kc = _make_oidc_kubeconfig(id_token=expired_token, refresh_token="old-refresh")
+    mock_client = _mock_httpx_client(
+        {"id_token": "unused"},
+        discovery_payload={
+            "issuer": "https://evil.example.com",
+            "token_endpoint": "https://evil.example.com/oauth/token",
+        },
+    )
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client):
+        with pytest.raises(ValueError, match="issuer"):
+            await KubeAuth(kubeconfig=kc)
+
+
+async def test_oidc_missing_id_token_without_refresh_token_raises():
+    kc = _make_oidc_kubeconfig(id_token=None, refresh_token=None)
+    with pytest.raises(ValueError, match="id-token"):
+        await KubeAuth(kubeconfig=kc)
+
+
+async def test_oidc_refresh_tolerates_readonly_kubeconfig(tmp_path):
+    expired_token = _make_jwt({"exp": time.time() - 60})
+    new_token = _make_jwt({"exp": time.time() + 3600})
+    kc_path = tmp_path / "kubeconfig"
+    kc_path.write_text(
+        yaml.safe_dump(
+            _make_oidc_kubeconfig(id_token=expired_token, refresh_token="old-refresh")
+        )
+    )
+    mock_client = _mock_httpx_client(
+        {"id_token": new_token, "refresh_token": "rotated-refresh"}
+    )
+
+    with patch("kr8s._auth.httpx.AsyncClient", return_value=mock_client) as mock_cls:
+        with patch(
+            "kr8s._config.KubeConfig.save", side_effect=PermissionError("read-only")
+        ):
+            auth = await KubeAuth(kubeconfig=str(kc_path))
+            await auth.reauthenticate()
+
+    assert auth.token == new_token
+    assert mock_cls.call_count == 1
