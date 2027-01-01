@@ -12,7 +12,6 @@ import os
 import pathlib
 import ssl
 import time
-from typing import Optional, Union
 from urllib.parse import urlparse
 
 import anyio
@@ -27,9 +26,7 @@ logger = logging.getLogger(__name__)
 _OIDC_EXPIRY_DELTA = 10
 
 
-def _is_jwt_expired(
-    token: str | None, expiry_delta: int = _OIDC_EXPIRY_DELTA
-) -> bool:
+def _is_jwt_expired(token: str | None, expiry_delta: int = _OIDC_EXPIRY_DELTA) -> bool:
     """Return True if a JWT is missing, malformed, or expiring within ``expiry_delta`` seconds."""
     if not isinstance(token, str) or not token:
         return True
